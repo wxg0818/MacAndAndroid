@@ -5,6 +5,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -14,11 +15,13 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -50,13 +53,16 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.cos
@@ -550,6 +556,260 @@ private fun StatusBadgePill(label: String, color: Color) {
             fontWeight = FontWeight.Medium,
             color = color,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+        )
+    }
+}
+
+/**
+ * 雷达环绕舞台中的单个 Mac 设备数据模型。
+ */
+data class RadarOrbitDevice(
+    val id: String,
+    val label: String,
+    val ipAddress: String,
+    val isConnected: Boolean = false
+)
+
+/**
+ * 雷达环绕主舞台：
+ * - 中心为流体光球 `LiquidOrbScanner`，背景叠加极淡同心轨道虚线；
+ * - 发现的 Mac 设备按左上 -> 右上 -> 左下 -> 右下 4 象限环绕分布（最多展示 4 台，超量由下方列表兜底）；
+ * - 点击任意设备节点直接发起连接。
+ */
+@Composable
+fun RadarOrbitStage(
+    isScanning: Boolean,
+    devices: List<RadarOrbitDevice>,
+    onDeviceClick: (RadarOrbitDevice) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val visibleDevices = remember(devices) { devices.take(4) }
+    val stageHeight by animateDpAsState(
+        targetValue = if (visibleDevices.isEmpty()) 124.dp else 214.dp,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "radar_stage_height"
+    )
+
+    val primary = MaterialTheme.colorScheme.primary
+    val slotAlignments = remember {
+        listOf(
+            Alignment.TopStart,
+            Alignment.TopEnd,
+            Alignment.BottomStart,
+            Alignment.BottomEnd
+        )
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(stageHeight),
+        contentAlignment = Alignment.Center
+    ) {
+        // 同心轨道虚线背景
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val center = Offset(size.width / 2f, size.height / 2f)
+            val innerRadius = (size.minDimension * 0.34f).coerceAtLeast(48.dp.toPx())
+            val outerRadius = (size.minDimension * 0.48f).coerceAtLeast(68.dp.toPx())
+            val dashEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 10f), 0f)
+
+            drawCircle(
+                color = primary.copy(alpha = if (isScanning) 0.16f else 0.09f),
+                radius = innerRadius,
+                center = center,
+                style = Stroke(width = 1.dp.toPx(), pathEffect = dashEffect)
+            )
+            if (visibleDevices.isNotEmpty() || isScanning) {
+                drawCircle(
+                    color = primary.copy(alpha = if (isScanning) 0.11f else 0.06f),
+                    radius = outerRadius,
+                    center = center,
+                    style = Stroke(width = 1.dp.toPx(), pathEffect = dashEffect)
+                )
+            }
+        }
+
+        // 中心流体光球
+        LiquidOrbScanner(
+            isActive = isScanning,
+            size = if (isScanning) 104.dp else 92.dp
+        )
+
+        // 周边环绕 Mac 设备节点（第 1 槽位固定在左上角）
+        visibleDevices.forEachIndexed { index, device ->
+            val alignment = slotAlignments[index]
+            OrbitMacNode(
+                device = device,
+                index = index,
+                onClick = { onDeviceClick(device) },
+                modifier = Modifier
+                    .align(alignment)
+                    .padding(horizontal = 2.dp, vertical = 2.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun OrbitMacNode(
+    device: RadarOrbitDevice,
+    index: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val connectedGreen = Color(0xFF1E9E5A)
+
+    var visible by remember(device.id) { mutableStateOf(false) }
+    LaunchedEffect(device.id) {
+        delay(index * 75L)
+        visible = true
+    }
+
+    val enterScale by animateFloatAsState(
+        targetValue = if (visible) 1f else 0.35f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "orbit_node_scale"
+    )
+    val enterAlpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(260),
+        label = "orbit_node_alpha"
+    )
+
+    // 柔和的悬浮呼吸微动效
+    val infinite = rememberInfiniteTransition(label = "orbit_node_float")
+    val floatOffset by infinite.animateFloat(
+        initialValue = -2.5f,
+        targetValue = 2.5f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = 2200 + index * 280,
+                easing = FastOutSlowInEasing
+            ),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "float_y"
+    )
+
+    val ipTail = remember(device.ipAddress) {
+        val parts = device.ipAddress.split(".")
+        if (parts.size == 4) ".${parts[2]}.${parts[3]}" else device.ipAddress
+    }
+
+    Column(
+        modifier = modifier
+            .width(86.dp)
+            .graphicsLayer {
+                scaleX = enterScale
+                scaleY = enterScale
+                alpha = enterAlpha
+                translationY = floatOffset
+            }
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 4.dp, horizontal = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Surface(
+                modifier = Modifier
+                    .size(48.dp)
+                    .border(
+                        width = if (device.isConnected) 2.dp else 1.2.dp,
+                        color = if (device.isConnected) connectedGreen else primary.copy(alpha = 0.32f),
+                        shape = CircleShape
+                    ),
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surface,
+                shadowElevation = 4.dp
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    MacBookVectorGlyph(
+                        tint = if (device.isConnected) connectedGreen else primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+
+            // 右上角在线 / 已连接状态点
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(12.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(2.dp)
+                    .clip(CircleShape)
+                    .background(if (device.isConnected) connectedGreen else primary)
+            )
+        }
+
+        Text(
+            text = device.label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
+
+        if (ipTail.isNotBlank()) {
+            Text(
+                text = ipTail,
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
+/**
+ * 纯 Compose Canvas 绘制极简 MacBook 图标（不依赖额外图标库）。
+ */
+@Composable
+private fun MacBookVectorGlyph(
+    tint: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = 1.8.dp.toPx()
+
+        // 屏幕外框
+        val screenLeft = w * 0.14f
+        val screenTop = h * 0.16f
+        val screenW = w * 0.72f
+        val screenH = h * 0.52f
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(screenLeft, screenTop),
+            size = Size(screenW, screenH),
+            cornerRadius = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx()),
+            style = Stroke(width = stroke)
+        )
+
+        // 机身底座横线
+        val baseY = h * 0.78f
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.06f, baseY),
+            end = Offset(w * 0.94f, baseY),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
         )
     }
 }

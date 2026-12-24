@@ -1,0 +1,147 @@
+import SwiftUI
+
+struct QuickActionGrid: View {
+    @ObservedObject var state: AppState
+
+    private let columns = Array(
+        repeating: GridItem(.flexible(), spacing: 12),
+        count: 6
+    )
+
+    var body: some View {
+        LazyVGrid(columns: columns, spacing: 12) {
+            QuickActionTile(
+                icon: "phone.fill",
+                iconColor: DesignTokens.primary,
+                title: "来电管理",
+                subtitle: state.activeCall != nil ? "正在来电…" : "提醒 / 挂断",
+                badgeText: state.callHistory.isEmpty ? nil : "\(state.callHistory.count)",
+                isPlanned: false
+            ) {
+                state.selectedTab = .phone
+            }
+
+            QuickActionTile(
+                icon: "message.fill",
+                iconColor: Color(red: 0.14, green: 0.56, blue: 0.98),
+                title: "短信",
+                subtitle: state.smsNotifications.isEmpty ? "查看（发送规划中）" : "\(state.smsNotifications.count) 条新短信",
+                badgeText: state.smsNotifications.isEmpty ? nil : "\(state.smsNotifications.count)",
+                isPlanned: false
+            ) {
+                state.selectedTab = .messages
+            }
+
+            QuickActionTile(
+                icon: "bell.fill",
+                iconColor: DesignTokens.warning,
+                title: "通知",
+                subtitle: "查看通知",
+                badgeText: state.notifications.isEmpty ? nil : "\(state.notifications.count)",
+                isPlanned: false
+            ) {
+                state.selectedTab = .notifications
+            }
+
+            QuickActionTile(
+                icon: "doc.on.clipboard.fill",
+                iconColor: Color(red: 0.45, green: 0.36, blue: 0.92),
+                title: "剪贴板",
+                subtitle: state.clipboardAutoSyncEnabled ? "双向同步" : "自动推送已关",
+                badgeText: state.clipboardHistory.isEmpty ? nil : "\(state.clipboardHistory.count)",
+                isPlanned: false
+            ) {
+                state.selectedTab = .clipboard
+            }
+
+            QuickActionTile(
+                icon: "folder.fill",
+                iconColor: DesignTokens.success,
+                title: "文件传输",
+                subtitle: "拖拽传输",
+                badgeText: state.fileTransfers.isEmpty ? nil : "\(state.fileTransfers.count)",
+                isPlanned: false
+            ) {
+                state.selectedTab = .files
+            }
+
+            QuickActionTile(
+                icon: "iphone",
+                iconColor: Color(red: 0.35, green: 0.44, blue: 0.58),
+                title: "设备管理",
+                subtitle: "状态 / 信任",
+                badgeText: state.trustedDevices.isEmpty ? nil : "\(state.trustedDevices.count)",
+                isPlanned: false
+            ) {
+                state.selectedTab = .devices
+            }
+        }
+    }
+}
+
+private struct QuickActionTile: View {
+    let icon: String
+    let iconColor: Color
+    let title: String
+    let subtitle: String
+    let badgeText: String?
+    let isPlanned: Bool
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack(alignment: .topTrailing) {
+                GlassCard(padding: 14, tint: isHovering ? iconColor : nil) {
+                    VStack(spacing: 8) {
+                        Image(systemName: icon)
+                            .font(.system(size: 24, weight: .medium))
+                            .foregroundStyle(isPlanned ? iconColor.opacity(0.55) : iconColor)
+                            .frame(width: 44, height: 44)
+                            .background(
+                                iconColor.opacity(isPlanned ? 0.08 : 0.13),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+
+                        HStack(spacing: 3) {
+                            Text(title)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(DesignTokens.textPrimary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(DesignTokens.textSecondary.opacity(0.65))
+                        }
+
+                        Text(subtitle)
+                            .font(.system(size: 11))
+                            .foregroundStyle(DesignTokens.textSecondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+                }
+
+                if isPlanned {
+                    PlannedTag()
+                        .padding(8)
+                } else if let badgeText {
+                    Text(badgeText)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(iconColor, in: Capsule())
+                        .padding(8)
+                }
+            }
+            .scaleEffect(isHovering ? 1.015 : 1.0)
+            .animation(.easeOut(duration: 0.15), value: isHovering)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovering = hovering
+        }
+    }
+}

@@ -1,8 +1,11 @@
 package com.xiaomicontinuity.companion.transport
 
+import android.Manifest
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import java.util.UUID
 
 /**
@@ -66,6 +69,14 @@ class ConnectionStore(context: Context) {
         prefs.edit().putBoolean(KEY_NOTIFY_FORWARD, enabled).apply()
     }
 
+    fun isSmsDirectForwardEnabled(): Boolean {
+        return prefs.getBoolean(KEY_SMS_DIRECT_FORWARD, true)
+    }
+
+    fun setSmsDirectForwardEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SMS_DIRECT_FORWARD, enabled).apply()
+    }
+
     fun clear() {
         prefs.edit()
             .remove(KEY_IP)
@@ -82,6 +93,7 @@ class ConnectionStore(context: Context) {
         private const val KEY_LABEL = "last_mac_label"
         private const val KEY_TOKEN = "last_mac_token"
         private const val KEY_NOTIFY_FORWARD = "notify_forward_enabled"
+        private const val KEY_SMS_DIRECT_FORWARD = "sms_direct_forward_enabled"
 
         fun isNotificationListenerGranted(context: Context): Boolean {
             val enabled = Settings.Secure.getString(
@@ -89,6 +101,21 @@ class ConnectionStore(context: Context) {
                 "enabled_notification_listeners"
             ) ?: return false
             return enabled.contains(context.packageName)
+        }
+
+        fun isReadSmsPermissionGranted(context: Context): Boolean {
+            return ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_SMS
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+
+        fun isSmsPermissionGranted(context: Context): Boolean {
+            val receiveGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECEIVE_SMS
+            ) == PackageManager.PERMISSION_GRANTED
+            return receiveGranted && isReadSmsPermissionGranted(context)
         }
     }
 }

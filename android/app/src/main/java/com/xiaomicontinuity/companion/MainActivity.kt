@@ -1,6 +1,11 @@
 package com.xiaomicontinuity.companion
 
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -16,6 +21,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,10 +32,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
@@ -37,9 +45,11 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
@@ -50,16 +60,20 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -69,47 +83,91 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import com.xiaomicontinuity.companion.discovery.UdpDiscovery
+import com.xiaomicontinuity.companion.notifications.NotificationForwardService
 import com.xiaomicontinuity.companion.protocol.Protocol
+import com.xiaomicontinuity.companion.transport.ClipboardSyncHelper
+import com.xiaomicontinuity.companion.transport.CommandReceiver
 import com.xiaomicontinuity.companion.transport.ConnectionStore
+import com.xiaomicontinuity.companion.transport.DeviceStatusCollector
 import com.xiaomicontinuity.companion.transport.FileTransferManager
 import com.xiaomicontinuity.companion.transport.FileTransferRecord
 import com.xiaomicontinuity.companion.transport.FileTransferState
 import com.xiaomicontinuity.companion.transport.HandshakeClient
+import com.xiaomicontinuity.companion.transport.HeartbeatManager
 import com.xiaomicontinuity.companion.transport.WifiMessenger
 import com.xiaomicontinuity.companion.ui.motion.ConnectedHeroStage
 import com.xiaomicontinuity.companion.ui.motion.ConnectionBeamBar
-import com.xiaomicontinuity.companion.ui.motion.LiquidOrbScanner
+import com.xiaomicontinuity.companion.ui.motion.RadarOrbitDevice
+import com.xiaomicontinuity.companion.ui.motion.RadarOrbitStage
 import com.xiaomicontinuity.companion.ui.motion.SpringDeviceCard
 import com.xiaomicontinuity.companion.ui.motion.StepStatusBadge
+import com.xiaomicontinuity.companion.ui.theme.ContinuityCard
+import com.xiaomicontinuity.companion.ui.theme.ContinuityColors
+import com.xiaomicontinuity.companion.ui.theme.ContinuityTheme
+import com.xiaomicontinuity.companion.util.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.InetAddress
 
 class MainActivity : ComponentActivity() {
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 统一浅色页面背景与深色状态栏/导航栏图标，避免顶部时间电量白底白字
+        window.statusBarColor = 0xFFF4F7FC.toInt()
+        window.navigationBarColor = 0xFFFFFFFF.toInt()
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
+        HeartbeatManager.start(applicationContext)
+        CommandReceiver.start(applicationContext)
         setContent {
-            MaterialTheme {
+            ContinuityTheme {
                 CompanionApp()
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        CommandReceiver.start(applicationContext)
+        HeartbeatManager.triggerNow()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            val text = ClipboardSyncHelper.readCurrentClipboardText(this)
+            if (!text.isNullOrBlank()) {
+                lifecycleScope.launch {
+                    ClipboardSyncHelper.pushTextToMac(applicationContext, text, force = false)
+                }
             }
         }
     }
 }
 
 private enum class CompanionTab(val label: String, val icon: ImageVector) {
-    Connect("连接", Icons.Default.Home),
-    Notifications("通知转发", Icons.Default.Notifications),
-    Files("文件互传", Icons.Default.Share)
+    Connect("首页", Icons.Default.Home),
+    Files("互传", Icons.Default.Share),
+    Notifications("设置", Icons.Default.Settings)
 }
 
 /**
@@ -157,12 +215,32 @@ fun CompanionApp() {
     val fileTransferManager = remember { FileTransferManager() }
     val scope = rememberCoroutineScope()
 
-    var messageText by remember { mutableStateOf("来自小米手机的测试消息") }
+    var messageText by remember { mutableStateOf("来自 Android 手机的测试消息") }
     var notificationForwardEnabled by remember {
         mutableStateOf(connectionStore.isNotificationForwardEnabled())
     }
     var notificationListenerGranted by remember {
         mutableStateOf(ConnectionStore.isNotificationListenerGranted(context))
+    }
+    val notificationServiceBound by NotificationForwardService.listenerConnected.collectAsState()
+    var smsDirectForwardEnabled by remember {
+        mutableStateOf(connectionStore.isSmsDirectForwardEnabled())
+    }
+    var smsPermissionGranted by remember {
+        mutableStateOf(ConnectionStore.isSmsPermissionGranted(context))
+    }
+
+    val smsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val allGranted = results[Manifest.permission.RECEIVE_SMS] == true &&
+            results[Manifest.permission.READ_SMS] == true
+        smsPermissionGranted = allGranted || ConnectionStore.isSmsPermissionGranted(context)
+        AppLogger.log(context, "UI", "短信权限申请结果 receive=${results[Manifest.permission.RECEIVE_SMS]} read=${results[Manifest.permission.READ_SMS]}")
+        if (smsPermissionGranted) {
+            smsDirectForwardEnabled = true
+            connectionStore.setSmsDirectForwardEnabled(true)
+        }
     }
 
     var fileReceiverReady by remember { mutableStateOf(false) }
@@ -170,12 +248,30 @@ fun CompanionApp() {
     val localIp = remember { FileTransferManager.getLocalIpv4Address() }
     val transferRecords = remember { mutableStateListOf<FileTransferRecord>() }
 
-    // 从系统「通知使用权」返回时自动刷新授权状态
+    // 从系统「通知使用权」返回时自动刷新授权状态，并在覆盖安装掉绑定时执行二段自动自愈
+    var autoForceRebindAttempted by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                notificationListenerGranted = ConnectionStore.isNotificationListenerGranted(context)
+                val granted = ConnectionStore.isNotificationListenerGranted(context)
+                notificationListenerGranted = granted
+                smsPermissionGranted = ConnectionStore.isSmsPermissionGranted(context)
+                // 覆盖安装后若已授权但系统尚未绑定：先温和重绑，2.5 秒仍未绑定则自动升级强力重绑（澎湃 OS 兜底）
+                if (granted && notificationForwardEnabled && !NotificationForwardService.listenerConnected.value) {
+                    NotificationForwardService.requestSystemRebind(context)
+                    if (!autoForceRebindAttempted) {
+                        autoForceRebindAttempted = true
+                        scope.launch {
+                            delay(2_500L)
+                            if (ConnectionStore.isNotificationListenerGranted(context) &&
+                                !NotificationForwardService.listenerConnected.value
+                            ) {
+                                NotificationForwardService.forceRebind(context)
+                            }
+                        }
+                    }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -192,6 +288,9 @@ fun CompanionApp() {
                 transferRecords[idx] = record
             } else {
                 transferRecords.add(0, record)
+                if (transferRecords.size > 100) {
+                    transferRecords.removeRange(100, transferRecords.size)
+                }
             }
         }
     }
@@ -212,7 +311,7 @@ fun CompanionApp() {
         scope.launch {
             delay(220)
             connectStep = ConnectStep.Handshaking
-            val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}"
+            val deviceName = DeviceStatusCollector.friendlyDeviceName(context)
             val phoneIp = localIp ?: "unknown"
             val result = handshakeClient.handshake(
                 targetAddress = target.address,
@@ -237,6 +336,8 @@ fun CompanionApp() {
                         label = result.response.macName,
                         authToken = finalToken
                     )
+                    HeartbeatManager.start(context)
+                    HeartbeatManager.triggerNow()
                     statusText = "已连接：${result.response.macName} ($targetIp)"
                 }
                 is HandshakeClient.HandshakeResult.Failure -> {
@@ -274,7 +375,7 @@ fun CompanionApp() {
     ) { uri ->
         val address = connectedAddress ?: return@rememberLauncherForActivityResult
         if (uri != null) {
-            val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}"
+            val deviceName = DeviceStatusCollector.friendlyDeviceName(context)
             scope.launch {
                 fileTransferManager.sendFile(
                     context = context,
@@ -290,38 +391,104 @@ fun CompanionApp() {
         }
     }
 
+    var callPermGranted by remember {
+        mutableStateOf(
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_PHONE_STATE
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                androidx.core.content.ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.ANSWER_PHONE_CALLS
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val callPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        callPermGranted = results[Manifest.permission.READ_PHONE_STATE] == true &&
+            results[Manifest.permission.ANSWER_PHONE_CALLS] == true
+    }
+
     Scaffold(
+        containerColor = ContinuityColors.PageBg,
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = ContinuityColors.PageBg,
+                    titleContentColor = ContinuityColors.TextPrimary
+                ),
                 title = {
                     Column {
                         Text(
                             text = "AndroidToMac",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = ContinuityColors.TextPrimary
                         )
                         Text(
-                            text = if (connectedAddress != null) "已连接：$connectedLabel" else "未连接 Mac",
+                            text = if (connectedAddress != null) "与 $connectedLabel 无缝协同" else "局域网跨设备协同伴侣",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (connectedAddress != null) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
+                            color = ContinuityColors.TextSecondary
                         )
+                    }
+                },
+                actions = {
+                    val isConn = connectedAddress != null
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (isConn) ContinuityColors.SuccessTint else ContinuityColors.BrandBlueTint,
+                        modifier = Modifier.padding(end = 16.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isConn) ContinuityColors.Success else ContinuityColors.BrandBlue)
+                            )
+                            Text(
+                                text = if (isConn) "已连接" else "未连接",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isConn) ContinuityColors.SuccessText else ContinuityColors.BrandBlue
+                            )
+                        }
                     }
                 }
             )
         },
         bottomBar = {
-            NavigationBar {
-                CompanionTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = currentTab == tab,
-                        onClick = { currentTab = tab },
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label) }
-                    )
+            Column {
+                HorizontalDivider(color = ContinuityColors.CardBorder, thickness = 1.dp)
+                NavigationBar(
+                    containerColor = Color.White,
+                    tonalElevation = 0.dp
+                ) {
+                    CompanionTab.entries.forEach { tab ->
+                        NavigationBarItem(
+                            selected = currentTab == tab,
+                            onClick = { currentTab = tab },
+                            icon = { Icon(tab.icon, contentDescription = tab.label) },
+                            label = {
+                                Text(
+                                    text = tab.label,
+                                    fontWeight = if (currentTab == tab) FontWeight.SemiBold else FontWeight.Medium
+                                )
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = ContinuityColors.BrandBlue,
+                                selectedTextColor = ContinuityColors.BrandBlue,
+                                indicatorColor = ContinuityColors.BrandBlueTint,
+                                unselectedIconColor = ContinuityColors.TextSecondary,
+                                unselectedTextColor = ContinuityColors.TextSecondary
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -331,13 +498,12 @@ fun CompanionApp() {
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             when (currentTab) {
                 CompanionTab.Connect -> ConnectTabContent(
                     isDiscovering = isDiscovering,
-                    isSending = isSending,
                     statusText = statusText,
                     discoveredMacs = discoveredMacs,
                     connectedAddress = connectedAddress,
@@ -350,8 +516,20 @@ fun CompanionApp() {
                     connectError = connectError,
                     connectingToLabel = connectingToLabel,
                     activePairingCode = activePairingCode,
-                    messageText = messageText,
-                    onMessageChange = { messageText = it },
+                    notifyReady = notificationForwardEnabled && notificationServiceBound,
+                    smsReady = smsDirectForwardEnabled && smsPermissionGranted,
+                    callReady = callPermGranted,
+                    onOpenSettings = { currentTab = CompanionTab.Notifications },
+                    onRequestCallPerm = {
+                        callPermLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.READ_PHONE_STATE,
+                                Manifest.permission.READ_CALL_LOG,
+                                Manifest.permission.ANSWER_PHONE_CALLS,
+                                Manifest.permission.READ_CONTACTS
+                            )
+                        )
+                    },
                     onDiscoverClick = {
                         if (isDiscovering) return@ConnectTabContent
                         isDiscovering = true
@@ -364,7 +542,7 @@ fun CompanionApp() {
                             statusText = if (results.isEmpty()) {
                                 "未发现任何 Mac，可尝试手动输入 IP，或确认两端在同一 Wi-Fi 下"
                             } else {
-                                "发现 ${results.size} 台 Mac，点击以连接"
+                                "发现 ${results.size} 台 Mac，点击设备图标即可连接"
                             }
                         }
                     },
@@ -382,17 +560,66 @@ fun CompanionApp() {
                         val remembered = rememberedMac ?: return@ConnectTabContent
                         val target = UdpDiscovery.fromManualInput(remembered.ipAddress, remembered.label)
                         if (target != null) connectTo(target)
+                    }
+                )
+
+                CompanionTab.Notifications -> NotificationsTabContent(
+                    enabled = notificationForwardEnabled,
+                    listenerGranted = notificationListenerGranted,
+                    serviceBound = notificationServiceBound,
+                    onToggle = { enabled ->
+                        notificationForwardEnabled = enabled
+                        connectionStore.setNotificationForwardEnabled(enabled)
+                        AppLogger.log(context, "UI", "切换「实时转发手机通知」=$enabled")
+                        if (enabled && notificationListenerGranted && !notificationServiceBound) {
+                            NotificationForwardService.requestSystemRebind(context)
+                        }
                     },
-                    onSendClick = {
+                    onForceRebind = {
+                        NotificationForwardService.forceRebind(context)
+                    },
+                    smsDirectEnabled = smsDirectForwardEnabled,
+                    smsPermissionGranted = smsPermissionGranted,
+                    onSmsDirectToggle = { enabled ->
+                        smsDirectForwardEnabled = enabled
+                        connectionStore.setSmsDirectForwardEnabled(enabled)
+                        AppLogger.log(context, "UI", "切换「短信正文直读」=$enabled")
+                        if (enabled && !smsPermissionGranted) {
+                            smsPermissionLauncher.launch(
+                                arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS)
+                            )
+                        }
+                    },
+                    onRequestSmsPermission = {
+                        smsPermissionLauncher.launch(
+                            arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS)
+                        )
+                    },
+                    callPermGranted = callPermGranted,
+                    onRequestCallPermission = {
+                        callPermLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.READ_PHONE_STATE,
+                                Manifest.permission.READ_CALL_LOG,
+                                Manifest.permission.ANSWER_PHONE_CALLS,
+                                Manifest.permission.READ_CONTACTS
+                            )
+                        )
+                    },
+                    connectedMac = connectedLabel.ifBlank { null },
+                    isSendingTest = isSending,
+                    testMessageText = messageText,
+                    onTestMessageChange = { messageText = it },
+                    onSendTestMessage = {
                         val address = connectedAddress
                         if (address == null) {
                             statusText = "请先连接一台 Mac"
-                            return@ConnectTabContent
+                            return@NotificationsTabContent
                         }
-                        if (isSending) return@ConnectTabContent
+                        if (isSending) return@NotificationsTabContent
                         isSending = true
                         scope.launch {
-                            val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}"
+                            val deviceName = DeviceStatusCollector.friendlyDeviceName(context)
                             val result = messenger.send(
                                 targetAddress = address,
                                 fromDevice = deviceName,
@@ -402,22 +629,48 @@ fun CompanionApp() {
                             )
                             isSending = false
                             statusText = if (result.isSuccess) {
-                                "消息已成功发送到 $connectedLabel"
+                                "测试消息已成功发送到 $connectedLabel"
                             } else {
                                 "发送失败：${result.exceptionOrNull()?.message}"
                             }
                         }
-                    }
-                )
-
-                CompanionTab.Notifications -> NotificationsTabContent(
-                    enabled = notificationForwardEnabled,
-                    listenerGranted = notificationListenerGranted,
-                    onToggle = { enabled ->
-                        notificationForwardEnabled = enabled
-                        connectionStore.setNotificationForwardEnabled(enabled)
                     },
-                    connectedMac = connectedLabel.ifBlank { null }
+                    testStatusFeedback = statusText,
+                    canSendLogToMac = connectedAddress != null || connectionStore.lastConnected() != null,
+                    onSendLogToMac = { onFeedback ->
+                        if (!BuildConfig.ENABLE_DEV_LOGS) return@NotificationsTabContent
+                        val targetAddr = connectedAddress ?: connectionStore.lastConnected()?.ipAddress?.let {
+                            runCatching { InetAddress.getByName(it) }.getOrNull()
+                        }
+                        if (targetAddr == null) {
+                            onFeedback("请先连接 Mac 后再发送日志")
+                            return@NotificationsTabContent
+                        }
+                        val targetIp = targetAddr.hostAddress ?: ""
+                        val targetName = connectedLabel.ifBlank { connectionStore.lastConnected()?.label ?: targetIp }
+                        val token = connectedToken ?: connectionStore.tokenForIp(targetIp)
+                        onFeedback("正在发送日志到 $targetName…")
+                        scope.launch {
+                            AppLogger.log(context, "Logger", "用户触发一键发送日志到 Mac ($targetIp)")
+                            val result = fileTransferManager.sendLocalFile(
+                                file = AppLogger.logFile(context),
+                                targetAddress = targetAddr,
+                                targetLabel = targetName,
+                                fromDevice = DeviceStatusCollector.friendlyDeviceName(context),
+                                deviceId = connectionStore.deviceId(),
+                                authToken = token,
+                                onRecordUpdate = { record -> upsertRecord(record) }
+                            )
+                            if (result.isSuccess) {
+                                AppLogger.log(context, "Logger", "日志文件已发送到 Mac ($targetIp)")
+                                onFeedback("已发送到 $targetName")
+                            } else {
+                                val err = result.exceptionOrNull()?.message ?: "发送失败"
+                                AppLogger.log(context, "Logger", "日志文件发送失败：$err", result.exceptionOrNull())
+                                onFeedback("发送失败：$err")
+                            }
+                        }
+                    }
                 )
 
                 CompanionTab.Files -> FilesTabContent(
@@ -438,7 +691,6 @@ fun CompanionApp() {
 @Composable
 private fun ConnectTabContent(
     isDiscovering: Boolean,
-    isSending: Boolean,
     statusText: String,
     discoveredMacs: List<UdpDiscovery.DiscoveredMac>,
     connectedAddress: InetAddress?,
@@ -451,15 +703,40 @@ private fun ConnectTabContent(
     connectError: String?,
     connectingToLabel: String,
     activePairingCode: String?,
-    messageText: String,
-    onMessageChange: (String) -> Unit,
+    notifyReady: Boolean,
+    smsReady: Boolean,
+    callReady: Boolean,
+    onOpenSettings: () -> Unit,
+    onRequestCallPerm: () -> Unit,
     onDiscoverClick: () -> Unit,
     onConnectClick: (UdpDiscovery.DiscoveredMac) -> Unit,
     onManualConnectClick: () -> Unit,
-    onReconnectRememberedClick: () -> Unit,
-    onSendClick: () -> Unit
+    onReconnectRememberedClick: () -> Unit
 ) {
+    val context = LocalContext.current
+    val homeScope = rememberCoroutineScope()
     var manualExpanded by remember { mutableStateOf(false) }
+    var clipboardFeedback by remember { mutableStateOf<String?>(null) }
+
+    val orderedDiscoveredMacs = remember(discoveredMacs.toList(), rememberedMac?.ipAddress) {
+        val rememberedIp = rememberedMac?.ipAddress
+        if (rememberedIp.isNullOrBlank()) {
+            discoveredMacs.toList()
+        } else {
+            discoveredMacs.sortedByDescending { it.address.hostAddress == rememberedIp }
+        }
+    }
+    val orbitDevices = remember(orderedDiscoveredMacs, connectedAddress?.hostAddress) {
+        orderedDiscoveredMacs.map { mac ->
+            val ip = mac.address.hostAddress ?: ""
+            RadarOrbitDevice(
+                id = "${mac.label}@$ip",
+                label = mac.label,
+                ipAddress = ip,
+                isConnected = connectedAddress?.hostAddress == ip
+            )
+        }
+    }
 
     val stageMode = when {
         isDiscovering -> "scanning"
@@ -492,7 +769,15 @@ private fun ConnectTabContent(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        LiquidOrbScanner(isActive = true, size = 116.dp)
+                        RadarOrbitStage(
+                            isScanning = true,
+                            devices = orbitDevices,
+                            onDeviceClick = { clicked ->
+                                orderedDiscoveredMacs
+                                    .firstOrNull { (it.address.hostAddress ?: "") == clicked.ipAddress }
+                                    ?.let(onConnectClick)
+                            }
+                        )
                         Text(
                             text = "正在搜索局域网内的 Mac…",
                             style = MaterialTheme.typography.titleMedium,
@@ -611,12 +896,88 @@ private fun ConnectTabContent(
                 }
 
                 "connected" -> {
-                    ConnectedHeroStage(
-                        macName = connectedLabel,
-                        macIp = connectedAddress?.hostAddress ?: "",
-                        localIp = localIp,
-                        onRescanClick = onDiscoverClick
-                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(
+                                Brush.linearGradient(
+                                    colors = listOf(ContinuityColors.BrandBlue, ContinuityColors.BrandBlueEnd)
+                                )
+                            )
+                            .padding(16.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = Color.White.copy(alpha = 0.18f),
+                                    modifier = Modifier.size(46.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.Home,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(24.dp)
+                                        )
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = connectedLabel.ifBlank { "Mac" },
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "Wi-Fi 直连 · ${connectedAddress?.hostAddress ?: ""}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.85f)
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.2f))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = Color.White.copy(alpha = 0.18f)
+                                ) {
+                                    Text(
+                                        text = if (localIp != null) "本机 $localIp · 心跳保活中" else "心跳保活中",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                                Surface(
+                                    onClick = onDiscoverClick,
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = Color.White
+                                ) {
+                                    Text(
+                                        text = "切换 Mac",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = ContinuityColors.BrandBlue,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 else -> {
@@ -625,7 +986,15 @@ private fun ConnectTabContent(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        LiquidOrbScanner(isActive = false, size = 96.dp)
+                        RadarOrbitStage(
+                            isScanning = false,
+                            devices = orbitDevices,
+                            onDeviceClick = { clicked ->
+                                orderedDiscoveredMacs
+                                    .firstOrNull { (it.address.hostAddress ?: "") == clicked.ipAddress }
+                                    ?.let(onConnectClick)
+                            }
+                        )
                         Text(
                             text = "连接你的 Mac",
                             style = MaterialTheme.typography.titleMedium,
@@ -665,15 +1034,15 @@ private fun ConnectTabContent(
         }
     }
 
-    // 发现的 Mac 列表（弹簧错峰入场）
-    if (discoveredMacs.isNotEmpty()) {
+    // 发现的 Mac 列表（<=4 台已由顶部雷达环绕舞台直接承载，仅 >4 台时展开完整兜底列表）
+    if (orderedDiscoveredMacs.size > 4) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                text = "附近的 Mac 设备（${discoveredMacs.size}）",
+                text = "全部附近的 Mac 设备（${orderedDiscoveredMacs.size}）",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold
             )
-            discoveredMacs.forEachIndexed { index, mac ->
+            orderedDiscoveredMacs.forEachIndexed { index, mac ->
                 val isThisOneConnected = connectedAddress?.hostAddress == mac.address.hostAddress
                 SpringDeviceCard(index = index) {
                     OutlinedCard(
@@ -734,91 +1103,206 @@ private fun ConnectTabContent(
         }
     }
 
+    // 2×2 跨设备协同能力总览网格（替代旧版霸占半屏的测试消息框）
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = "跨设备协同能力",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = ContinuityColors.TextSecondary,
+            modifier = Modifier.padding(horizontal = 4.dp)
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            CapabilityTile(
+                modifier = Modifier.weight(1f),
+                icon = Icons.Default.Notifications,
+                iconTint = ContinuityColors.Warning,
+                iconBg = ContinuityColors.WarningTint,
+                title = "通知同步",
+                subtitle = if (notifyReady) "监听已绑定" else "点击去设置",
+                isReady = notifyReady,
+                onClick = onOpenSettings
+            )
+            CapabilityTile(
+                modifier = Modifier.weight(1f),
+                icon = Icons.AutoMirrored.Filled.Send,
+                iconTint = ContinuityColors.BrandBlue,
+                iconBg = ContinuityColors.BrandBlueTint,
+                title = "短信直读",
+                subtitle = if (smsReady) "验证码直传" else "未开启",
+                isReady = smsReady,
+                onClick = onOpenSettings
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            CapabilityTile(
+                modifier = Modifier.weight(1f),
+                icon = Icons.Default.Call,
+                iconTint = ContinuityColors.Success,
+                iconBg = ContinuityColors.SuccessTint,
+                title = "来电管理",
+                subtitle = if (callReady) "提醒 / 挂断就绪" else "点击一键授权",
+                isReady = callReady,
+                onClick = { if (callReady) onOpenSettings() else onRequestCallPerm() }
+            )
+            CapabilityTile(
+                modifier = Modifier.weight(1f),
+                icon = Icons.Default.Share,
+                iconTint = ContinuityColors.ClipboardPurple,
+                iconBg = ContinuityColors.ClipboardTint,
+                title = "剪贴板",
+                subtitle = "点此发往 Mac",
+                isReady = connectedAddress != null,
+                onClick = {
+                    val text = ClipboardSyncHelper.readCurrentClipboardText(context)
+                    if (text.isNullOrBlank()) {
+                        clipboardFeedback = "手机剪贴板为空或非纯文本"
+                    } else {
+                        clipboardFeedback = "正在同步到 Mac…"
+                        homeScope.launch {
+                            val res = ClipboardSyncHelper.pushTextToMac(context, text, force = true)
+                            clipboardFeedback = if (res.isSuccess) {
+                                "已发送剪贴板到 Mac（${text.length} 字）"
+                            } else {
+                                "同步失败：${res.exceptionOrNull()?.message ?: "请检查连接"}"
+                            }
+                        }
+                    }
+                }
+            )
+        }
+        if (!clipboardFeedback.isNullOrBlank()) {
+            Text(
+                text = clipboardFeedback!!,
+                style = MaterialTheme.typography.bodySmall,
+                color = ContinuityColors.BrandBlue,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        }
+    }
+
     // 手动输入 IP（默认折叠收纳，避免干扰主视觉）
-    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+    ContinuityCard(padding = 14.dp, cornerRadius = 18.dp) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "手动输入 Mac IP / Tailscale 地址",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = ContinuityColors.TextPrimary
+            )
+            TextButton(onClick = { manualExpanded = !manualExpanded }) {
+                Text(if (manualExpanded) "收起" else "展开")
+                Icon(
+                    imageVector = if (manualExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        AnimatedVisibility(visible = manualExpanded) {
+            Column(
+                modifier = Modifier.padding(top = 8.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "若路由器隔离广播导致扫描不到，可在 Mac 高级诊断页查看局域网 IP 后手动连接。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ContinuityColors.TextSecondary
+                )
+                OutlinedTextField(
+                    value = manualIpInput,
+                    onValueChange = onManualIpChange,
+                    label = { Text("例如 192.168.1.20") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                Button(
+                    onClick = onManualConnectClick,
+                    enabled = manualIpInput.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("连接此 IP")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CapabilityTile(
+    modifier: Modifier = Modifier,
+    icon: ImageVector,
+    iconTint: Color,
+    iconBg: Color,
+    title: String,
+    subtitle: String,
+    isReady: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        color = ContinuityColors.CardSurface,
+        border = androidx.compose.foundation.BorderStroke(1.dp, ContinuityColors.CardBorder),
+        shadowElevation = 1.dp
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "手动输入 Mac 的 IP 地址",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
-                )
-                TextButton(onClick = { manualExpanded = !manualExpanded }) {
-                    Text(if (manualExpanded) "收起" else "展开")
-                    Icon(
-                        imageVector = if (manualExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
-
-            AnimatedVisibility(visible = manualExpanded) {
-                Column(
-                    modifier = Modifier.padding(top = 8.dp, bottom = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                Surface(
+                    shape = RoundedCornerShape(11.dp),
+                    color = iconBg,
+                    modifier = Modifier.size(36.dp)
                 ) {
-                    Text(
-                        text = "若路由器隔离广播导致扫描不到，可在 Mac 概览页查看局域网 IP 后手动连接。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    OutlinedTextField(
-                        value = manualIpInput,
-                        onValueChange = onManualIpChange,
-                        label = { Text("例如 192.168.1.20") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
-                    )
-                    Button(
-                        onClick = onManualConnectClick,
-                        enabled = manualIpInput.isNotBlank(),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("连接此 IP")
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = iconTint,
+                            modifier = Modifier.size(19.dp)
+                        )
                     }
                 }
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(if (isReady) ContinuityColors.Success else ContinuityColors.Warning)
+                )
             }
-        }
-    }
-
-    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(
-                text = "链路连通性测试",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = "向已连接的 Mac 发送一条测试文本，验证 Mac 端系统通知弹窗与列表接收。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            OutlinedTextField(
-                value = messageText,
-                onValueChange = onMessageChange,
-                label = { Text("测试消息内容") },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = false,
-                maxLines = 3
-            )
-
-            Button(
-                onClick = onSendClick,
-                enabled = connectedAddress != null && !isSending && messageText.isNotBlank(),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(if (isSending) "发送中…" else "发送消息到 Mac")
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = ContinuityColors.TextPrimary
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isReady) ContinuityColors.SuccessText else ContinuityColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
@@ -828,16 +1312,33 @@ private fun ConnectTabContent(
 private fun NotificationsTabContent(
     enabled: Boolean,
     listenerGranted: Boolean,
+    serviceBound: Boolean,
     onToggle: (Boolean) -> Unit,
-    connectedMac: String?
+    onForceRebind: () -> Unit,
+    smsDirectEnabled: Boolean,
+    smsPermissionGranted: Boolean,
+    onSmsDirectToggle: (Boolean) -> Unit,
+    onRequestSmsPermission: () -> Unit,
+    callPermGranted: Boolean,
+    onRequestCallPermission: () -> Unit,
+    connectedMac: String?,
+    isSendingTest: Boolean,
+    testMessageText: String,
+    onTestMessageChange: (String) -> Unit,
+    onSendTestMessage: () -> Unit,
+    testStatusFeedback: String,
+    canSendLogToMac: Boolean,
+    onSendLogToMac: (onFeedback: (String) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
+    var logLines by remember { mutableStateOf(AppLogger.readRecentLines(context, 60)) }
+    var logActionHint by remember { mutableStateOf<String?>(null) }
+    val logFilePath = remember { AppLogger.logFile(context).absolutePath }
+    var testExpanded by remember { mutableStateOf(false) }
+    var keepAliveExpanded by remember { mutableStateOf(false) }
 
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
+    ContinuityCard(padding = 16.dp, cornerRadius = 20.dp) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -874,6 +1375,48 @@ private fun NotificationsTabContent(
                 }
             )
 
+            // 实时显示监听服务是否真正已绑定系统通道
+            AssistChip(
+                onClick = {
+                    if (listenerGranted && !serviceBound) {
+                        onForceRebind()
+                        logLines = AppLogger.readRecentLines(context, 60)
+                        logActionHint = "已尝试强制重新绑定通知监听服务，请等待 1~2 秒后刷新日志"
+                    }
+                },
+                label = {
+                    Text(
+                        when {
+                            serviceBound -> "监听服务状态：● 已连接系统通道"
+                            listenerGranted -> "监听服务状态：● 未绑定（点此强制重绑）"
+                            else -> "监听服务状态：未启动（请先授权通知使用权）"
+                        }
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (serviceBound) Icons.Default.CheckCircle else Icons.Default.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            )
+
+            if (listenerGranted && !serviceBound) {
+                Button(
+                    onClick = {
+                        onForceRebind()
+                        logLines = AppLogger.readRecentLines(context, 60)
+                        logActionHint = "已执行强制重绑；若仍未连接，请点下方按钮在系统设置里重开关一次「通知使用权」"
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("立即重新绑定通知监听服务")
+                }
+            }
+
             HorizontalDivider()
 
             Text(
@@ -898,19 +1441,354 @@ private fun NotificationsTabContent(
     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                text = "后台保活建议（小米 HyperOS）",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "短信正文直读（推荐）",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "绕开 Android 15+ 及部分国产系统短信脱敏折叠，完整转发验证码与正文",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(checked = smsDirectEnabled, onCheckedChange = onSmsDirectToggle)
+            }
+
+            AssistChip(
+                onClick = {},
+                label = {
+                    Text(
+                        if (smsPermissionGranted) "「接收 + 读取短信」权限：已授权" else "「接收 + 读取短信」权限：未完全授权"
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (smsPermissionGranted) Icons.Default.CheckCircle else Icons.Default.Info,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             )
+
+            if (!smsPermissionGranted) {
+                Button(
+                    onClick = onRequestSmsPermission,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("授予「接收短信」权限以显示完整短信内容")
+                }
+            }
+
+            OutlinedButton(
+                onClick = {
+                    runCatching {
+                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.fromParts("package", context.packageName, null)
+                        }
+                        context.startActivity(intent)
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("前往应用权限页（可开启自启动与通知类短信权限）")
+            }
+        }
+    }
+
+    // 运行日志与一键发 Mac 诊断卡片
+    var clipboardSyncHint by remember { mutableStateOf<String?>(null) }
+    val cardScope = rememberCoroutineScope()
+
+    ContinuityCard(padding = 16.dp, cornerRadius = 20.dp) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                text = "为保证息屏后仍能实时转发通知，后续正式版将启用前台保活服务，并需在系统设置中开启「自启动」与「省电策略：无限制」。",
+                text = "来电管理与双向剪贴板",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = ContinuityColors.TextPrimary
+            )
+
+            AssistChip(
+                onClick = {},
+                label = {
+                    Text(
+                        if (callPermGranted) "来电提醒与挂断权限：已授权" else "来电提醒与挂断权限：未授权"
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (callPermGranted) Icons.Default.CheckCircle else Icons.Default.Info,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            )
+
+            if (!callPermGranted) {
+                Button(
+                    onClick = onRequestCallPermission,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("授予来电提醒与远程挂断权限")
+                }
+            }
+
+            HorizontalDivider(color = ContinuityColors.Divider)
+
+            Text(
+                text = "Mac 复制的文本会自动同步到手机；手机端在打开本应用时自动同步，也可在下拉控制中心添加「发剪贴板到 Mac」磁贴或使用系统分享一键发送。",
                 style = MaterialTheme.typography.bodySmall,
+                color = ContinuityColors.TextSecondary
+            )
+
+            OutlinedButton(
+                onClick = {
+                    val text = ClipboardSyncHelper.readCurrentClipboardText(context)
+                    if (text.isNullOrBlank()) {
+                        clipboardSyncHint = "手机剪贴板为空或非纯文本"
+                    } else {
+                        clipboardSyncHint = "正在同步到 Mac…"
+                        cardScope.launch {
+                            val res = ClipboardSyncHelper.pushTextToMac(context, text, force = true)
+                            clipboardSyncHint = if (res.isSuccess) {
+                                "已发送当前剪贴板到 Mac（${text.length} 字）"
+                            } else {
+                                "同步失败：${res.exceptionOrNull()?.message ?: "请检查连接"}"
+                            }
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Text("立即发送手机剪贴板到 Mac")
+            }
+
+            if (!clipboardSyncHint.isNullOrBlank()) {
+                Text(
+                    text = clipboardSyncHint!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ContinuityColors.BrandBlue
+                )
+            }
+        }
+    }
+
+    // 折叠收纳：连接测试与保活指引（不再干扰首页）
+    ContinuityCard(padding = 14.dp, cornerRadius = 20.dp) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "发送测试消息到 Mac",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ContinuityColors.TextPrimary
+                )
+                TextButton(onClick = { testExpanded = !testExpanded }) {
+                    Text(if (testExpanded) "收起" else "展开")
+                }
+            }
+            AnimatedVisibility(visible = testExpanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = testMessageText,
+                        onValueChange = onTestMessageChange,
+                        label = { Text("测试消息内容") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    Button(
+                        onClick = onSendTestMessage,
+                        enabled = connectedMac != null && !isSendingTest && testMessageText.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text(if (isSendingTest) "发送中…" else "发送测试消息")
+                    }
+                    if (testStatusFeedback.isNotBlank()) {
+                        Text(
+                            text = testStatusFeedback,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ContinuityColors.TextSecondary
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = ContinuityColors.Divider)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "后台保活设置指引",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ContinuityColors.TextPrimary
+                )
+                TextButton(onClick = { keepAliveExpanded = !keepAliveExpanded }) {
+                    Text(if (keepAliveExpanded) "收起" else "查看")
+                }
+            }
+            AnimatedVisibility(visible = keepAliveExpanded) {
+                Text(
+                    text = "为保证息屏后仍能实时转发通知与来电，请在系统应用详情中开启「自启动」与「省电策略：无限制」，并在多任务界面锁定本应用。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ContinuityColors.TextSecondary,
+                    modifier = Modifier.padding(bottom = 4.dp)
+                )
+            }
+        }
+    }
+
+    if (BuildConfig.ENABLE_DEV_LOGS) {
+    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "运行日志与排查（开发模式）",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        logLines = AppLogger.readRecentLines(context, 60)
+                        logActionHint = "已刷新（共 ${logLines.size} 条）"
+                    }) {
+                        Text("刷新")
+                    }
+                    TextButton(onClick = {
+                        AppLogger.clear(context)
+                        logLines = AppLogger.readRecentLines(context, 60)
+                        logActionHint = "日志已清空"
+                    }) {
+                        Text("清空")
+                    }
+                }
+            }
+
+            Text(
+                text = "日志路径：$logFilePath",
+                style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(170.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                    .verticalScroll(rememberScrollState())
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                if (logLines.isEmpty()) {
+                    Text(
+                        text = "暂无日志。收到新通知或短信后点击「刷新」即可查看完整转发链路与失败原因。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    logLines.forEach { line ->
+                        Text(
+                            text = line,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+
+            if (!logActionHint.isNullOrBlank()) {
+                Text(
+                    text = logActionHint!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Button(
+                onClick = {
+                    onSendLogToMac { feedback ->
+                        logActionHint = feedback
+                        logLines = AppLogger.readRecentLines(context, 60)
+                    }
+                },
+                enabled = canSendLogToMac,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("一键发送日志到 Mac 解析")
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val exported = AppLogger.exportToDownloads(context)
+                        if (exported.isSuccess) {
+                            logActionHint = "已导出到 ${exported.getOrNull()}"
+                        } else {
+                            logActionHint = "导出失败：${exported.exceptionOrNull()?.message}"
+                        }
+                        runCatching {
+                            context.startActivity(
+                                Intent.createChooser(AppLogger.buildOpenLogIntent(context), "打开日志文件")
+                            )
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("导出并打开日志")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        val allText = AppLogger.readAllText(context)
+                        if (allText.isBlank()) {
+                            logActionHint = "当前暂无可复制的日志"
+                        } else {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("AndroidToMac Log", allText))
+                            logActionHint = "已复制全部日志到剪贴板"
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("复制日志")
+                }
+            }
         }
+    }
     }
 }
 
@@ -926,58 +1804,107 @@ private fun FilesTabContent(
     onClearRecords: () -> Unit
 ) {
     val context = LocalContext.current
+    val transferScope = rememberCoroutineScope()
+    var transferClipHint by remember { mutableStateOf<String?>(null) }
 
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
+    ContinuityCard(padding = 16.dp, cornerRadius = 22.dp) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "局域网文件互传",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                AssistChip(
-                    onClick = {},
-                    label = { Text(if (receiverReady) "接收就绪 :${Protocol.FILE_PORT}" else "接收未启动") }
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "局域网极速互传",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = ContinuityColors.TextPrimary
+                    )
+                    Text(
+                        text = if (connectedMac != null) {
+                            "已连接 $connectedMac · 原画质直传"
+                        } else {
+                            "请先在「首页」连接一台 Mac"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ContinuityColors.TextSecondary
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (receiverReady) ContinuityColors.SuccessTint else ContinuityColors.WarningTint
+                ) {
+                    Text(
+                        text = if (receiverReady) "就绪" else "未启动",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (receiverReady) ContinuityColors.SuccessText else ContinuityColors.Warning,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
             }
 
             Text(
                 text = buildString {
-                    append(
-                        if (connectedMac != null) {
-                            "已连接目标：$connectedMac"
-                        } else {
-                            "请先在「连接」页连接一台 Mac"
-                        }
-                    )
-                    if (localIp != null) {
-                        append("\n本机接收地址：$localIp:${Protocol.FILE_PORT}（接收保存至 Download/XiaomiContinuity）")
-                    }
+                    append("接收保存至 Download/AndroidToMac")
                     if (!receiverError.isNullOrBlank()) {
                         append("\n接收服务异常：$receiverError")
                     }
                 },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                style = MaterialTheme.typography.labelSmall,
+                color = ContinuityColors.TextSecondary
             )
-
-            Spacer(Modifier.height(2.dp))
 
             Button(
                 onClick = onPickFileClick,
                 enabled = foundAddress != null,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = ContinuityColors.BrandBlue)
             ) {
                 Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("选择手机文件发送到 Mac")
+                Text("选择手机文件发送到 Mac", fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+
+    // 互传页剪贴板快捷卡片
+    ContinuityCard(padding = 14.dp, cornerRadius = 18.dp) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "发送当前剪贴板到 Mac",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ContinuityColors.TextPrimary
+                )
+                Text(
+                    text = transferClipHint ?: "也支持下拉控制中心磁贴与系统分享",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (transferClipHint != null) ContinuityColors.BrandBlue else ContinuityColors.TextSecondary
+                )
+            }
+            TextButton(
+                onClick = {
+                    val text = ClipboardSyncHelper.readCurrentClipboardText(context)
+                    if (text.isNullOrBlank()) {
+                        transferClipHint = "手机剪贴板为空"
+                    } else {
+                        transferClipHint = "同步中…"
+                        transferScope.launch {
+                            val res = ClipboardSyncHelper.pushTextToMac(context, text, force = true)
+                            transferClipHint = if (res.isSuccess) "已同步到 Mac" else "同步失败"
+                        }
+                    }
+                }
+            ) {
+                Text("立即同步", fontWeight = FontWeight.SemiBold)
             }
         }
     }

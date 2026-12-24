@@ -1,20 +1,62 @@
+import AppKit
 import Foundation
 import Combine
 
 enum SidebarTab: String, CaseIterable, Identifiable {
-    case overview = "设备概览"
-    case notifications = "手机通知"
-    case files = "文件互传"
-    case logs = "运行日志"
+    case home = "首页"
+    case phone = "电话"
+    case messages = "短信"
+    case notifications = "通知"
+    case files = "文件"
+    case clipboard = "剪贴板"
+    case devices = "设备"
+    case settings = "设置"
 
     var id: String { rawValue }
 
     var systemImage: String {
         switch self {
-        case .overview: return "laptopcomputer.and.iphone"
-        case .notifications: return "bell.badge"
-        case .files: return "folder.badge.arrow.up.right"
-        case .logs: return "terminal"
+        case .home: return "house.fill"
+        case .phone: return "phone"
+        case .messages: return "message"
+        case .notifications: return "bell"
+        case .files: return "folder"
+        case .clipboard: return "doc.on.clipboard"
+        case .devices: return "iphone"
+        case .settings: return "gearshape"
+        }
+    }
+
+    var isPlanned: Bool {
+        false
+    }
+}
+
+enum SettingsSubTab: String, CaseIterable, Identifiable {
+    case general = "常规设置"
+    case diagnostics = "高级诊断"
+
+    var id: String { rawValue }
+}
+
+enum DeviceConnectionStatus: Equatable {
+    case unpaired
+    case connected
+    case offline
+}
+
+enum ConnectionTransportType: String {
+    case none = "未连接"
+    case wifi = "Wi-Fi"
+    case usb = "USB"
+    case tailscale = "Tailscale"
+
+    var systemImage: String {
+        switch self {
+        case .none: return "wifi.slash"
+        case .wifi: return "wifi"
+        case .usb: return "cable.connector"
+        case .tailscale: return "network"
         }
     }
 }
@@ -41,6 +83,12 @@ struct ReceivedNotificationItem: Identifiable, Equatable {
         self.title = title
         self.text = text
         self.receivedAt = receivedAt
+    }
+
+    var isSms: Bool {
+        guard let appName else { return false }
+        let lower = appName.lowercased()
+        return appName == "短信" || lower.contains("sms") || lower.contains("message")
     }
 
     var displayTitle: String {
@@ -93,12 +141,85 @@ struct FileTransferItem: Identifiable {
     }
 }
 
+struct ClipboardHistoryItem: Identifiable {
+    let id: UUID
+    let direction: TransferDirection
+    let fromDevice: String
+    let text: String
+    let timestamp: Date
+
+    init(
+        id: UUID = UUID(),
+        direction: TransferDirection,
+        fromDevice: String,
+        text: String,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.direction = direction
+        self.fromDevice = fromDevice
+        self.text = text
+        self.timestamp = timestamp
+    }
+}
+
+struct CallRecordItem: Identifiable {
+    let id: UUID
+    let fromDevice: String
+    let phoneNumber: String
+    let contactName: String?
+    var state: String // "ringing" | "offhook" | "idle" | "rejected"
+    let timestamp: Date
+
+    init(
+        id: UUID = UUID(),
+        fromDevice: String,
+        phoneNumber: String,
+        contactName: String? = nil,
+        state: String,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.fromDevice = fromDevice
+        self.phoneNumber = phoneNumber
+        self.contactName = contactName
+        self.state = state
+        self.timestamp = timestamp
+    }
+
+    var displayCaller: String {
+        if let name = contactName, !name.isEmpty {
+            return "\(name)（\(phoneNumber)）"
+        }
+        return phoneNumber.isEmpty ? "未知来电" : phoneNumber
+    }
+}
+
+struct RecentActivityItem: Identifiable {
+    enum Kind {
+        case call
+        case sms
+        case notification
+        case fileIncoming
+        case fileOutgoing
+    }
+
+    let id: String
+    let kind: Kind
+    let title: String
+    let subtitle: String
+    let timestamp: Date
+    let targetTab: SidebarTab
+    let notificationRef: ReceivedNotificationItem?
+}
+
 final class AppState: ObservableObject {
     static let shared = AppState()
 
     @Published var discoveryReady: Bool = false
     @Published var messageReady: Bool = false
     @Published var fileServerReady: Bool = false
+    @Published var menuBarReady: Bool = true
     @Published var lastConnectedDevice: String? = nil
     @Published var lastPeerHost: String? = nil
     @Published var lastSeenAt: Date? = nil
@@ -106,17 +227,188 @@ final class AppState: ObservableObject {
     /// 这个状态专门由握手协议设置，不依赖"用户发过一条测试消息"这个前提条件。
     @Published var handshakedPhoneName: String? = nil
     @Published var handshakedPhoneFilePort: Int? = nil
-    @Published var selectedTab: SidebarTab = .overview
+    @Published var selectedTab: SidebarTab = .home
+    @Published var settingsSubTab: SettingsSubTab = .general
     @Published var activeNotificationDetail: ReceivedNotificationItem? = nil
+    @Published var toastBanner: ReceivedNotificationItem? = nil
     @Published var notificationAuthStatus: NotificationAuthStatus = .unknown
     @Published var pendingPairing: PendingPairingRequest? = nil
     @Published var trustedDevices: [TrustedDevice] = TrustStore.shared.devices
     @Published var notifications: [ReceivedNotificationItem] = []
     @Published var fileTransfers: [FileTransferItem] = []
+    @Published var clipboardHistory: [ClipboardHistoryItem] = []
+    @Published var clipboardAutoSyncEnabled: Bool = {
+        if UserDefaults.standard.object(forKey: "com.xiaomicontinuity.clipboardAutoSync.v1") == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: "com.xiaomicontinuity.clipboardAutoSync.v1")
+    }() {
+        didSet {
+            UserDefaults.standard.set(clipboardAutoSyncEnabled, forKey: "com.xiaomicontinuity.clipboardAutoSync.v1")
+        }
+    }
+    @Published var activeCall: CallRecordItem? = nil
+    @Published var activeCallActionError: String? = nil
+    @Published var callHistory: [CallRecordItem] = []
+    @Published var receiveDirectoryPath: String = FileTransferService.shared.receiveDirectory.path
+    @Published var isCustomReceiveDirectory: Bool = FileTransferService.shared.isUsingCustomReceiveDirectory
+
+    // 心跳与设备状态字段（由 v3 心跳包实时更新）
+    @Published var connectionStatus: DeviceConnectionStatus = .unpaired
+    @Published var reportedTransport: ConnectionTransportType = .none
+    @Published var now: Date = Date()
+    @Published var batteryLevel: Int? = nil
+    @Published var isCharging: Bool? = nil
+    @Published var bluetoothEnabled: Bool? = nil
+    @Published var rttMs: Int? = nil
+    @Published var packetLossRate: Double? = nil
+    @Published var lastHeartbeatAt: Date? = nil
+    @Published var lastConnectionError: String? = nil
+    @Published var phoneNotificationListenerBound: Bool? = nil
+    @Published var hasPendingClipboardForPhone: Bool = false
+
+    private let pendingClipboardLock = NSLock()
+    private var pendingClipboardPayload: ClipboardSyncMessage? = nil
+    private var pendingClipboardEnqueuedAt: Date? = nil
+    private let pendingClipboardTTL: TimeInterval = 300
 
     let hostName: String = Host.current().localizedName ?? "Mac"
+    private let maxNotifications = 200
+    private let maxFileTransfers = 100
+    private let maxClipboardHistory = 50
+    private let maxCallHistory = 100
+    private let heartbeatOfflineThreshold: TimeInterval = 75
+    private let legacyIdleOfflineThreshold: TimeInterval = 300
+    private var toastDismissWorkItem: DispatchWorkItem? = nil
+    private var presenceTimer: Timer? = nil
+    private var wakeObserver: NSObjectProtocol? = nil
 
-    private init() {}
+    private init() {
+        startPresenceMonitoring()
+    }
+
+    var isDeviceConnected: Bool {
+        connectionStatus == .connected
+    }
+
+    var activeChannelCount: Int {
+        [discoveryReady, messageReady, fileServerReady].filter { $0 }.count
+    }
+
+    var connectionTransport: ConnectionTransportType {
+        guard connectionStatus == .connected else { return .none }
+        return reportedTransport == .none ? .wifi : reportedTransport
+    }
+
+    private func startPresenceMonitoring() {
+        DispatchQueue.main.async {
+            self.presenceTimer?.invalidate()
+            self.presenceTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+                self?.refreshClockAndPresence()
+            }
+            self.wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.refreshClockAndPresence()
+            }
+        }
+    }
+
+    func refreshClockAndPresence() {
+        let current = Date()
+        self.now = current
+
+        guard self.connectionStatus == .connected else { return }
+
+        if let lastHb = self.lastHeartbeatAt {
+            if current.timeIntervalSince(lastHb) > heartbeatOfflineThreshold {
+                self.connectionStatus = .offline
+                AppLog.shared.append("设备已离线（超过 \(Int(heartbeatOfflineThreshold)) 秒未收到心跳）：\(self.lastConnectedDevice ?? "未知设备")")
+            }
+        } else if let lastSeen = self.lastSeenAt {
+            if current.timeIntervalSince(lastSeen) > legacyIdleOfflineThreshold {
+                self.connectionStatus = .offline
+                AppLog.shared.append("设备长时间未活跃（超过 \(Int(legacyIdleOfflineThreshold / 60)) 分钟），已切换为离线状态")
+            }
+        }
+    }
+
+    var smsNotifications: [ReceivedNotificationItem] {
+        notifications.filter { $0.isSms }
+    }
+
+    var recentActivities: [RecentActivityItem] {
+        var items: [RecentActivityItem] = []
+
+        for c in callHistory.prefix(8) {
+            let stateText: String
+            switch c.state {
+            case "ringing": stateText = "来电响铃"
+            case "offhook": stateText = "已接听"
+            case "rejected": stateText = "已挂断"
+            default: stateText = "通话结束"
+            }
+            items.append(
+                RecentActivityItem(
+                    id: "call-\(c.id.uuidString)",
+                    kind: .call,
+                    title: "来电：\(c.displayCaller)",
+                    subtitle: "\(stateText) · \(c.fromDevice)",
+                    timestamp: c.timestamp,
+                    targetTab: .phone,
+                    notificationRef: nil
+                )
+            )
+        }
+
+        for n in notifications.prefix(12) {
+            if n.isSms {
+                let sender = (n.title?.isEmpty == false) ? n.title! : "新短信"
+                items.append(
+                    RecentActivityItem(
+                        id: "sms-\(n.id.uuidString)",
+                        kind: .sms,
+                        title: "短信：\(sender)",
+                        subtitle: n.text,
+                        timestamp: n.receivedAt,
+                        targetTab: .messages,
+                        notificationRef: n
+                    )
+                )
+            } else {
+                items.append(
+                    RecentActivityItem(
+                        id: "notif-\(n.id.uuidString)",
+                        kind: .notification,
+                        title: n.displayTitle,
+                        subtitle: n.text,
+                        timestamp: n.receivedAt,
+                        targetTab: .notifications,
+                        notificationRef: n
+                    )
+                )
+            }
+        }
+
+        for f in fileTransfers.prefix(12) {
+            let prefix = f.direction == .incoming ? "接收文件" : "发送文件"
+            items.append(
+                RecentActivityItem(
+                    id: "file-\(f.id.uuidString)",
+                    kind: f.direction == .incoming ? .fileIncoming : .fileOutgoing,
+                    title: "\(prefix)：\(f.fileName)",
+                    subtitle: "\(f.peerDevice) · \(ByteCountFormatter.string(fromByteCount: f.totalBytes, countStyle: .file))",
+                    timestamp: f.timestamp,
+                    targetTab: .files,
+                    notificationRef: nil
+                )
+            )
+        }
+
+        return items.sorted { $0.timestamp > $1.timestamp }
+    }
 
     func setDiscoveryReady(_ ready: Bool) {
         DispatchQueue.main.async { self.discoveryReady = ready }
@@ -128,6 +420,10 @@ final class AppState: ObservableObject {
 
     func setFileServerReady(_ ready: Bool) {
         DispatchQueue.main.async { self.fileServerReady = ready }
+    }
+
+    func recordConnectionError(_ message: String) {
+        DispatchQueue.main.async { self.lastConnectionError = message }
     }
 
     func markDevicePinged(peerHost: String?) {
@@ -143,11 +439,66 @@ final class AppState: ObservableObject {
     /// 不必像以前那样靠"发一条测试消息"才能触发识别。
     func recordHandshake(phoneName: String, phoneIp: String, filePort: Int) {
         DispatchQueue.main.async {
+            let current = Date()
             self.handshakedPhoneName = phoneName
             self.handshakedPhoneFilePort = filePort
             self.lastConnectedDevice = phoneName
             self.lastPeerHost = phoneIp
-            self.lastSeenAt = Date()
+            self.lastSeenAt = current
+            self.now = current
+            self.connectionStatus = .connected
+            if self.reportedTransport == .none {
+                self.reportedTransport = .wifi
+            }
+            self.lastConnectionError = nil
+        }
+    }
+
+    func recordHeartbeat(_ request: HeartbeatRequest, peerHost: String?) {
+        DispatchQueue.main.async {
+            let current = Date()
+            let wasOfflineOrNew = (self.connectionStatus != .connected)
+
+            self.lastConnectedDevice = request.fromDevice
+            if let peerHost, !peerHost.isEmpty {
+                self.lastPeerHost = peerHost
+            }
+            self.lastHeartbeatAt = current
+            self.lastSeenAt = current
+            self.now = current
+            self.connectionStatus = .connected
+            self.lastConnectionError = nil
+
+            if let battery = request.batteryLevel {
+                self.batteryLevel = battery
+            }
+            if let charging = request.isCharging {
+                self.isCharging = charging
+            }
+            if let bt = request.bluetoothEnabled {
+                self.bluetoothEnabled = bt
+            }
+            if let rtt = request.lastRttMs {
+                self.rttMs = rtt
+            }
+            if let loss = request.packetLossRate {
+                self.packetLossRate = loss
+            }
+            if let bound = request.notificationListenerBound {
+                self.phoneNotificationListenerBound = bound
+            }
+            if let net = request.networkType?.lowercased() {
+                switch net {
+                case "usb": self.reportedTransport = .usb
+                case "tailscale": self.reportedTransport = .tailscale
+                case "wifi": self.reportedTransport = .wifi
+                default: break
+                }
+            }
+
+            if wasOfflineOrNew {
+                AppLog.shared.append("设备心跳已恢复在线：\(request.fromDevice)")
+            }
         }
     }
 
@@ -167,14 +518,42 @@ final class AppState: ObservableObject {
             receivedAt: Date()
         )
         DispatchQueue.main.async {
+            let current = Date()
             self.lastConnectedDevice = fromDevice
-            self.lastSeenAt = Date()
+            self.lastSeenAt = current
+            self.now = current
+            self.connectionStatus = .connected
             if let peerHost, !peerHost.isEmpty {
                 self.lastPeerHost = peerHost
             }
             self.notifications.insert(item, at: 0)
+            if self.notifications.count > self.maxNotifications {
+                self.notifications.removeLast(self.notifications.count - self.maxNotifications)
+            }
         }
         return item
+    }
+
+    func showToastBanner(_ item: ReceivedNotificationItem, duration: TimeInterval = 5.0) {
+        DispatchQueue.main.async {
+            self.toastDismissWorkItem?.cancel()
+            self.toastBanner = item
+            let work = DispatchWorkItem { [weak self] in
+                if self?.toastBanner?.id == item.id {
+                    self?.toastBanner = nil
+                }
+            }
+            self.toastDismissWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+        }
+    }
+
+    func dismissToastBanner() {
+        DispatchQueue.main.async {
+            self.toastDismissWorkItem?.cancel()
+            self.toastDismissWorkItem = nil
+            self.toastBanner = nil
+        }
     }
 
     func presentPairingRequest(_ request: PendingPairingRequest) {
@@ -212,8 +591,15 @@ final class AppState: ObservableObject {
 
     func openNotificationDetail(_ item: ReceivedNotificationItem) {
         DispatchQueue.main.async {
-            self.selectedTab = .notifications
+            self.selectedTab = item.isSms ? .messages : .notifications
             self.activeNotificationDetail = item
+        }
+    }
+
+    func openDiagnostics() {
+        DispatchQueue.main.async {
+            self.settingsSubTab = .diagnostics
+            self.selectedTab = .settings
         }
     }
 
@@ -233,6 +619,9 @@ final class AppState: ObservableObject {
                 self.fileTransfers[idx] = item
             } else {
                 self.fileTransfers.insert(item, at: 0)
+                if self.fileTransfers.count > self.maxFileTransfers {
+                    self.fileTransfers.removeLast(self.fileTransfers.count - self.maxFileTransfers)
+                }
             }
         }
     }
@@ -261,5 +650,146 @@ final class AppState: ObservableObject {
 
     func clearFileTransfers() {
         DispatchQueue.main.async { self.fileTransfers.removeAll() }
+    }
+
+    func recordClipboardItem(text: String, direction: TransferDirection, fromDevice: String) {
+        let item = ClipboardHistoryItem(direction: direction, fromDevice: fromDevice, text: text)
+        DispatchQueue.main.async {
+            self.clipboardHistory.insert(item, at: 0)
+            if self.clipboardHistory.count > self.maxClipboardHistory {
+                self.clipboardHistory.removeLast(self.clipboardHistory.count - self.maxClipboardHistory)
+            }
+        }
+    }
+
+    func clearClipboardHistory() {
+        DispatchQueue.main.async { self.clipboardHistory.removeAll() }
+    }
+
+    func enqueuePendingClipboard(_ payload: ClipboardSyncMessage) {
+        pendingClipboardLock.lock()
+        pendingClipboardPayload = payload
+        pendingClipboardEnqueuedAt = Date()
+        pendingClipboardLock.unlock()
+        DispatchQueue.main.async {
+            self.hasPendingClipboardForPhone = true
+        }
+    }
+
+    func consumePendingClipboard() -> ClipboardSyncMessage? {
+        pendingClipboardLock.lock()
+        defer { pendingClipboardLock.unlock() }
+        guard let payload = pendingClipboardPayload,
+              let enqueuedAt = pendingClipboardEnqueuedAt else {
+            return nil
+        }
+        pendingClipboardPayload = nil
+        pendingClipboardEnqueuedAt = nil
+        DispatchQueue.main.async {
+            self.hasPendingClipboardForPhone = false
+        }
+        if Date().timeIntervalSince(enqueuedAt) > pendingClipboardTTL {
+            return nil
+        }
+        return payload
+    }
+
+    func recordCallEvent(_ msg: CallEventMessage, peerHost: String?) {
+        DispatchQueue.main.async {
+            let current = Date()
+            self.lastConnectedDevice = msg.fromDevice
+            self.lastSeenAt = current
+            self.now = current
+            self.connectionStatus = .connected
+            if let peerHost, !peerHost.isEmpty {
+                self.lastPeerHost = peerHost
+            }
+
+            let number = msg.phoneNumber?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let name = msg.contactName?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            switch msg.state {
+            case "ringing":
+                // 同一次来电可能先收到空号码广播，1~2 秒后再收到带姓名/号码的补发；此时原地合并更新，不重复插入记录
+                if let existing = self.activeCall,
+                   current.timeIntervalSince(existing.timestamp) < 15 {
+                    let mergedNumber = !number.isEmpty ? number : existing.phoneNumber
+                    let mergedName = (name?.isEmpty == false) ? name : existing.contactName
+                    let updated = CallRecordItem(
+                        id: existing.id,
+                        fromDevice: msg.fromDevice,
+                        phoneNumber: mergedNumber,
+                        contactName: mergedName,
+                        state: "ringing",
+                        timestamp: existing.timestamp
+                    )
+                    self.activeCall = updated
+                    if let idx = self.callHistory.firstIndex(where: { $0.id == existing.id }) {
+                        self.callHistory[idx] = updated
+                    }
+                    return
+                }
+                let record = CallRecordItem(
+                    fromDevice: msg.fromDevice,
+                    phoneNumber: number,
+                    contactName: name,
+                    state: "ringing",
+                    timestamp: current
+                )
+                self.activeCall = record
+                self.activeCallActionError = nil
+                self.callHistory.insert(record, at: 0)
+                if self.callHistory.count > self.maxCallHistory {
+                    self.callHistory.removeLast(self.callHistory.count - self.maxCallHistory)
+                }
+                AppLog.shared.append("收到来电提醒：\(record.displayCaller)")
+            case "offhook":
+                if let active = self.activeCall {
+                    if let idx = self.callHistory.firstIndex(where: { $0.id == active.id }) {
+                        self.callHistory[idx].state = "offhook"
+                    }
+                }
+                self.activeCall = nil
+            default: // idle
+                if let active = self.activeCall {
+                    if let idx = self.callHistory.firstIndex(where: { $0.id == active.id }),
+                       self.callHistory[idx].state == "ringing" {
+                        self.callHistory[idx].state = "idle"
+                    }
+                }
+                self.activeCall = nil
+            }
+        }
+    }
+
+    func markActiveCallRejected() {
+        DispatchQueue.main.async {
+            if let active = self.activeCall,
+               let idx = self.callHistory.firstIndex(where: { $0.id == active.id }) {
+                self.callHistory[idx].state = "rejected"
+            }
+            self.activeCall = nil
+            self.activeCallActionError = nil
+        }
+    }
+
+    func dismissActiveCall() {
+        DispatchQueue.main.async {
+            self.activeCall = nil
+            self.activeCallActionError = nil
+        }
+    }
+
+    func clearCallHistory() {
+        DispatchQueue.main.async { self.callHistory.removeAll() }
+    }
+
+    func refreshReceiveDirectory() {
+        let path = FileTransferService.shared.receiveDirectory.path
+        let isCustom = FileTransferService.shared.isUsingCustomReceiveDirectory
+        DispatchQueue.main.async {
+            self.receiveDirectoryPath = path
+            self.isCustomReceiveDirectory = isCustom
+        }
     }
 }

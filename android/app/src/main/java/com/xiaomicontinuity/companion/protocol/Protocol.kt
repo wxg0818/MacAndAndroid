@@ -15,18 +15,25 @@ object Protocol {
     /** 双端双向文件流式互传的 TCP 端口。 */
     const val FILE_PORT = 38901
 
+    /** Android 端反向指令监听的 TCP 端口（Mac -> Android：剪贴板、来电控制）。 */
+    const val COMMAND_PORT = 38902
+
     /** Android 广播的发现请求内容。 */
     const val DISCOVERY_PING = "XIAOMI_CONTINUITY_DISCOVER"
 
     /** Mac 对发现请求的回应前缀，后面跟 Mac 自己的设备名。 */
     const val DISCOVERY_PONG_PREFIX = "XIAOMI_CONTINUITY_HERE:"
 
-    /** 协议版本号（v2：支持配对确认、Token 鉴权与富通知字段）。 */
-    const val PROTOCOL_VERSION = 2
+    /** 协议版本号（v3：在 v2 配对鉴权与富通知基础上，新增心跳、设备状态、剪贴板与来电管理）。 */
+    const val PROTOCOL_VERSION = 3
 
     const val TYPE_HANDSHAKE = "handshake"
     const val TYPE_CHAT = "chat"
     const val TYPE_NOTIFICATION = "notification"
+    const val TYPE_HEARTBEAT = "heartbeat"
+    const val TYPE_CLIPBOARD_SYNC = "clipboard_sync"
+    const val TYPE_CALL_EVENT = "call_event"
+    const val TYPE_CALL_ACTION = "call_action"
 
     data class ChatMessage(
         val type: String = TYPE_CHAT,
@@ -156,5 +163,150 @@ object Protocol {
                 )
             }
         }
+    }
+
+    /** 手机 -> Mac 的心跳与设备状态快照。 */
+    data class HeartbeatRequest(
+        val deviceId: String,
+        val authToken: String,
+        val fromDevice: String,
+        val seq: Int,
+        val sentAtMillis: Long,
+        val batteryLevel: Int? = null,
+        val isCharging: Boolean? = null,
+        val bluetoothEnabled: Boolean? = null,
+        val networkType: String? = null,
+        val lastRttMs: Int? = null,
+        val packetLossRate: Double? = null,
+        val notificationListenerBound: Boolean? = null
+    ) {
+        fun toJson(): String = JSONObject().apply {
+            put("type", TYPE_HEARTBEAT)
+            put("deviceId", deviceId)
+            put("authToken", authToken)
+            put("fromDevice", fromDevice)
+            put("seq", seq)
+            put("sentAtMillis", sentAtMillis)
+            if (batteryLevel != null) put("batteryLevel", batteryLevel)
+            if (isCharging != null) put("isCharging", isCharging)
+            if (bluetoothEnabled != null) put("bluetoothEnabled", bluetoothEnabled)
+            if (!networkType.isNullOrBlank()) put("networkType", networkType)
+            if (lastRttMs != null) put("lastRttMs", lastRttMs)
+            if (packetLossRate != null) put("packetLossRate", packetLossRate)
+            if (notificationListenerBound != null) put("notificationListenerBound", notificationListenerBound)
+        }.toString()
+    }
+
+    /** Mac -> 手机 的心跳回包（支持捎带待同步剪贴板兜底）。 */
+    data class HeartbeatResponse(
+        val status: String,
+        val seq: Int,
+        val echoSentAtMillis: Long,
+        val reason: String? = null,
+        val pendingClipboard: ClipboardSyncMessage? = null
+    ) {
+        companion object {
+            fun fromJson(raw: String): HeartbeatResponse {
+                val obj = JSONObject(raw)
+                val clipObj = obj.optJSONObject("pendingClipboard")
+                return HeartbeatResponse(
+                    status = obj.optString("status", "error"),
+                    seq = obj.optInt("seq", 0),
+                    echoSentAtMillis = obj.optLong("echoSentAtMillis", 0L),
+                    reason = obj.optString("reason").takeIf { it.isNotBlank() },
+                    pendingClipboard = clipObj?.let { ClipboardSyncMessage.fromJson(it.toString()) }
+                )
+            }
+        }
+    }
+
+    /** 双向剪贴板同步消息。 */
+    data class ClipboardSyncMessage(
+        val deviceId: String? = null,
+        val authToken: String? = null,
+        val fromDevice: String,
+        val origin: String,
+        val contentHash: String,
+        val text: String,
+        val sentAtMillis: Long
+    ) {
+        fun toJson(): String = JSONObject().apply {
+            put("type", TYPE_CLIPBOARD_SYNC)
+            if (!deviceId.isNullOrBlank()) put("deviceId", deviceId)
+            if (!authToken.isNullOrBlank()) put("authToken", authToken)
+            put("fromDevice", fromDevice)
+            put("origin", origin)
+            put("contentHash", contentHash)
+            put("text", text)
+            put("sentAtMillis", sentAtMillis)
+        }.toString()
+
+        companion object {
+            fun fromJson(raw: String): ClipboardSyncMessage {
+                val obj = JSONObject(raw)
+                return ClipboardSyncMessage(
+                    deviceId = obj.optString("deviceId").takeIf { it.isNotBlank() },
+                    authToken = obj.optString("authToken").takeIf { it.isNotBlank() },
+                    fromDevice = obj.optString("fromDevice", "Mac"),
+                    origin = obj.optString("origin", "mac"),
+                    contentHash = obj.optString("contentHash", ""),
+                    text = obj.optString("text", ""),
+                    sentAtMillis = obj.optLong("sentAtMillis", System.currentTimeMillis())
+                )
+            }
+        }
+    }
+
+    /** 手机 -> Mac 的来电状态事件。 */
+    data class CallEventMessage(
+        val deviceId: String,
+        val authToken: String,
+        val fromDevice: String,
+        val state: String, // "ringing" | "offhook" | "idle"
+        val phoneNumber: String? = null,
+        val contactName: String? = null,
+        val timestampMillis: Long = System.currentTimeMillis()
+    ) {
+        fun toJson(): String = JSONObject().apply {
+            put("type", TYPE_CALL_EVENT)
+            put("deviceId", deviceId)
+            put("authToken", authToken)
+            put("fromDevice", fromDevice)
+            put("state", state)
+            if (!phoneNumber.isNullOrBlank()) put("phoneNumber", phoneNumber)
+            if (!contactName.isNullOrBlank()) put("contactName", contactName)
+            put("timestampMillis", timestampMillis)
+        }.toString()
+    }
+
+    /** Mac -> 手机 的来电控制指令。 */
+    data class CallActionRequest(
+        val deviceId: String? = null,
+        val authToken: String? = null,
+        val action: String, // "reject" | "accept"
+        val sentAtMillis: Long = System.currentTimeMillis()
+    ) {
+        companion object {
+            fun fromJson(raw: String): CallActionRequest {
+                val obj = JSONObject(raw)
+                return CallActionRequest(
+                    deviceId = obj.optString("deviceId").takeIf { it.isNotBlank() },
+                    authToken = obj.optString("authToken").takeIf { it.isNotBlank() },
+                    action = obj.optString("action", ""),
+                    sentAtMillis = obj.optLong("sentAtMillis", System.currentTimeMillis())
+                )
+            }
+        }
+    }
+
+    /** 反向指令通用回包。 */
+    data class CommandAck(
+        val status: String,
+        val message: String? = null
+    ) {
+        fun toJson(): String = JSONObject().apply {
+            put("status", status)
+            if (!message.isNullOrBlank()) put("message", message)
+        }.toString()
     }
 }

@@ -1,11 +1,17 @@
 import AppKit
 import SwiftUI
 
+final class ContinuityAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // 关闭主窗口时保留菜单栏与底层网络监听服务常驻
+        false
+    }
+}
+
 @main
 struct XiaomiContinuityDesktopApp: App {
-    // 两个网络服务常驻：发现广播响应 + 消息监听。Demo 阶段跟随主窗口生命周期；
-    // 正式版本应迁移到菜单栏常驻（见 docs/XIAOMI_CONTINUITY_SPEC.md 第十五章），
-    // 关闭主窗口后仍需保持连接，这里暂不实现，先把链路跑通。
+    @NSApplicationDelegateAdaptor(ContinuityAppDelegate.self) private var appDelegate
+
     private let discoveryResponder = DiscoveryResponder()
     private let messageListener = MessageListener()
 
@@ -19,13 +25,34 @@ struct XiaomiContinuityDesktopApp: App {
         discoveryResponder.start()
         messageListener.start()
         FileTransferService.shared.start()
-        AppLog.shared.append("MacToAndroid 已启动")
+        ClipboardSyncService.shared.start()
+        AppLog.shared.append("MacToAndroid macOS 端已启动")
     }
 
     var body: some Scene {
-        WindowGroup {
-            ContentView()
+        WindowGroup("MacToAndroid", id: "main") {
+            MainWindowView()
         }
-        .defaultSize(width: 820, height: 540)
+        .defaultSize(width: 960, height: 640)
+
+        MenuBarExtra("MacToAndroid", systemImage: "laptopcomputer.and.iphone") {
+            MenuBarContentHost()
+        }
+    }
+}
+
+private struct MenuBarContentHost: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        MenuBarView {
+            NSApplication.shared.setActivationPolicy(.regular)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            if let existing = NSApplication.shared.windows.first(where: { $0.canBecomeMain }) {
+                existing.makeKeyAndOrderFront(nil)
+            } else {
+                openWindow(id: "main")
+            }
+        }
     }
 }
