@@ -64,6 +64,91 @@ data class FileTransferRecord(
 class FileTransferManager {
     private val chunkSize = 64 * 1024
 
+    /**
+     * 直接发送应用本地文件（例如诊断日志）到 Mac（复用 TCP 38901 文件直传协议）。
+     */
+    suspend fun sendLocalFile(
+        file: File,
+        targetAddress: InetAddress,
+        targetLabel: String,
+        fromDevice: String,
+        deviceId: String? = null,
+        authToken: String? = null,
+        mimeType: String = "text/plain",
+        port: Int = Protocol.FILE_PORT,
+        onRecordUpdate: (FileTransferRecord) -> Unit = {}
+    ): Result<FileTransferRecord> = withContext(Dispatchers.IO) {
+        if (!file.exists() || file.length() == 0L) {
+            return@withContext Result.failure(IllegalStateException("日志文件为空或不存在"))
+        }
+        val fileName = file.name
+        val fileSize = file.length()
+        var record = FileTransferRecord(
+            isIncoming = false,
+            peerDevice = targetLabel,
+            fileName = fileName,
+            totalBytes = fileSize,
+            transferredBytes = 0L,
+            state = FileTransferState.IN_PROGRESS,
+            mimeType = mimeType
+        )
+        onRecordUpdate(record)
+        try {
+            FileInputStream(file).use { stream ->
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(targetAddress, port), 5000)
+                    val output = socket.getOutputStream()
+
+                    val header = Protocol.FileTransferHeader(
+                        deviceId = deviceId,
+                        authToken = authToken,
+                        fromDevice = fromDevice,
+                        fileName = fileName,
+                        fileSize = fileSize,
+                        mimeType = mimeType
+                    )
+                    output.write((header.toJson() + "\n").toByteArray(Charsets.UTF_8))
+
+                    val buffer = ByteArray(chunkSize)
+                    var sent = 0L
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                        sent += read
+                    }
+                    output.flush()
+
+                    socket.soTimeout = 10_000
+                    val ackLine = readLineUtf8(socket.getInputStream())
+                    val ack = ackLine?.let { runCatching { Protocol.FileTransferAck.fromJson(it) }.getOrNull() }
+                    if (ack != null && ack.status != "ok") {
+                        val failed = record.copy(
+                            state = FileTransferState.FAILED,
+                            errorMessage = ack.message ?: "对方拒绝或保存失败"
+                        )
+                        onRecordUpdate(failed)
+                        return@withContext Result.failure(IllegalStateException(failed.errorMessage))
+                    }
+
+                    val completed = record.copy(
+                        transferredBytes = fileSize,
+                        state = FileTransferState.COMPLETED
+                    )
+                    onRecordUpdate(completed)
+                    Result.success(completed)
+                }
+            }
+        } catch (e: Exception) {
+            val failed = record.copy(
+                state = FileTransferState.FAILED,
+                errorMessage = e.message ?: e.javaClass.simpleName
+            )
+            onRecordUpdate(failed)
+            Result.failure(e)
+        }
+    }
+
     suspend fun sendFile(
         context: Context,
         uri: Uri,
@@ -328,7 +413,7 @@ class FileTransferManager {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mimeType ?: "application/octet-stream")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/XiaomiContinuity")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/AndroidToMac")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val resolver = context.contentResolver
@@ -344,7 +429,7 @@ class FileTransferManager {
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
                 }
                 resolver.update(itemUri, doneValues, null, null)
-                return itemUri to "Download/XiaomiContinuity/$fileName"
+                return itemUri to "Download/AndroidToMac/$fileName"
             } catch (e: Exception) {
                 resolver.delete(itemUri, null, null)
                 throw e
@@ -352,7 +437,7 @@ class FileTransferManager {
         } else {
             val baseDir = File(
                 context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir,
-                "XiaomiContinuity"
+                "AndroidToMac"
             )
             baseDir.mkdirs()
             val dest = File(baseDir, fileName)

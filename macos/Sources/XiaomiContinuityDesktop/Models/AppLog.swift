@@ -7,6 +7,7 @@ final class AppLog: ObservableObject {
     static let shared = AppLog()
 
     @Published private(set) var lines: [String] = []
+    private let maxLines = 500
 
     private init() {}
 
@@ -14,6 +15,9 @@ final class AppLog: ObservableObject {
         let timestamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
         DispatchQueue.main.async {
             self.lines.append("[\(timestamp)] \(text)")
+            if self.lines.count > self.maxLines {
+                self.lines.removeFirst(self.lines.count - self.maxLines)
+            }
         }
     }
 

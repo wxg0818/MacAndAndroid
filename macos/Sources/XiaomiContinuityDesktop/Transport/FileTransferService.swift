@@ -12,10 +12,50 @@ final class FileTransferService {
     private let transferQueue = DispatchQueue(label: "com.xiaomicontinuity.filetransfer", qos: .userInitiated)
     private let chunkSize = 64 * 1024
 
-    var receiveDirectory: URL {
+    private let customDirDefaultsKey = "com.xiaomicontinuity.customReceiveDirectory.v1"
+
+    var defaultReceiveDirectory: URL {
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
-        return downloads.appendingPathComponent("XiaomiContinuity", isDirectory: true)
+        return downloads.appendingPathComponent("MacToAndroid", isDirectory: true)
+    }
+
+    var isUsingCustomReceiveDirectory: Bool {
+        guard let saved = UserDefaults.standard.string(forKey: customDirDefaultsKey),
+              !saved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    var receiveDirectory: URL {
+        if let saved = UserDefaults.standard.string(forKey: customDirDefaultsKey),
+           !saved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let customURL = URL(fileURLWithPath: saved, isDirectory: true)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: customURL.path, isDirectory: &isDir), isDir.boolValue {
+                return customURL
+            }
+            if (try? FileManager.default.createDirectory(at: customURL, withIntermediateDirectories: true)) != nil {
+                return customURL
+            }
+            AppLog.shared.append("自定义接收目录不可用（\(saved)），已自动回退到默认目录")
+        }
+        return defaultReceiveDirectory
+    }
+
+    func setCustomReceiveDirectory(_ url: URL?) {
+        if let url {
+            let standardized = url.standardizedFileURL
+            UserDefaults.standard.set(standardized.path, forKey: customDirDefaultsKey)
+            ensureReceiveDirectory()
+            AppLog.shared.append("已更改文件接收目录：\(standardized.path)")
+        } else {
+            UserDefaults.standard.removeObject(forKey: customDirDefaultsKey)
+            ensureReceiveDirectory()
+            AppLog.shared.append("已恢复默认文件接收目录：\(defaultReceiveDirectory.path)")
+        }
+        AppState.shared.refreshReceiveDirectory()
     }
 
     private init() {}

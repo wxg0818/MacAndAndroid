@@ -12,13 +12,20 @@ enum Protocol {
     /// TCP 文件流式互传端口（双端均监听此端口，支持双向直传）。
     static let filePort: UInt16 = 38901
 
-    /// 协议版本号（v2：支持配对确认、Token 鉴权与富通知字段）。
-    static let protocolVersion = 2
+    /// Android 端反向指令监听端口（Mac -> Android：剪贴板同步、来电拒接/接听）。
+    static let commandPort: UInt16 = 38902
+
+    /// 协议版本号（v3：在 v2 配对鉴权与富通知基础上，新增心跳、设备状态、剪贴板与来电管理）。
+    static let protocolVersion = 3
 
     /// 消息类型标记，写在 JSON 的 "type" 字段里。
     static let typeHandshake = "handshake"
     static let typeChat = "chat"
     static let typeNotification = "notification"
+    static let typeHeartbeat = "heartbeat"
+    static let typeClipboardSync = "clipboard_sync"
+    static let typeCallEvent = "call_event"
+    static let typeCallAction = "call_action"
 
     static let discoveryPing = "XIAOMI_CONTINUITY_DISCOVER"
     static let discoveryPongPrefix = "XIAOMI_CONTINUITY_HERE:"
@@ -87,6 +94,71 @@ struct FileTransferHeader: Codable {
 }
 
 struct FileTransferAck: Codable {
+    let status: String
+    let message: String?
+}
+
+/// 手机 -> Mac 的心跳与设备状态快照（合一减少请求次数）。
+struct HeartbeatRequest: Codable {
+    let type: String?
+    let deviceId: String?
+    let authToken: String?
+    let fromDevice: String
+    let seq: Int
+    let sentAtMillis: Int64
+    let batteryLevel: Int?
+    let isCharging: Bool?
+    let bluetoothEnabled: Bool?
+    let networkType: String?
+    let lastRttMs: Int?
+    let packetLossRate: Double?
+    let notificationListenerBound: Bool?
+}
+
+/// Mac -> 手机 的心跳回包（原样回显发送时间戳，并可捎带待同步剪贴板兜底）。
+struct HeartbeatResponse: Codable {
+    let status: String
+    let seq: Int
+    let echoSentAtMillis: Int64
+    let reason: String?
+    let pendingClipboard: ClipboardSyncMessage?
+}
+
+/// 双向剪贴板同步消息。
+struct ClipboardSyncMessage: Codable {
+    let type: String?
+    let deviceId: String?
+    let authToken: String?
+    let fromDevice: String
+    let origin: String // "mac" or "android"
+    let contentHash: String
+    let text: String
+    let sentAtMillis: Int64
+}
+
+/// 手机 -> Mac 的来电状态事件。
+struct CallEventMessage: Codable {
+    let type: String?
+    let deviceId: String?
+    let authToken: String?
+    let fromDevice: String
+    let state: String // "ringing" | "offhook" | "idle"
+    let phoneNumber: String?
+    let contactName: String?
+    let timestampMillis: Int64
+}
+
+/// Mac -> 手机 的来电控制指令。
+struct CallActionRequest: Codable {
+    let type: String
+    let deviceId: String?
+    let authToken: String?
+    let action: String // "reject" | "accept"
+    let sentAtMillis: Int64
+}
+
+/// 反向指令通用回包。
+struct CommandAck: Codable {
     let status: String
     let message: String?
 }

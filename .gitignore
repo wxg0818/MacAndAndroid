@@ -2,6 +2,7 @@
 .DS_Store
 *.swp
 .idea/
+.openidea/
 *.iml
 
 # Unified release outputs
@@ -18,3 +19,6 @@ android/build/
 android/app/build/
 android/local.properties
 android/captures/
+android/keystore.properties
+*.jks
+*.keystore

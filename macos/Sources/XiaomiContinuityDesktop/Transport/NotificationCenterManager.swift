@@ -11,6 +11,8 @@ final class NotificationCenterManager: NSObject, UNUserNotificationCenterDelegat
 
     private let categoryId = "XIAOMI_PHONE_NOTIFICATION"
     private let copyActionId = "COPY_NOTIFICATION_TEXT"
+    private let callCategoryId = "XIAOMI_INCOMING_CALL"
+    private let rejectCallActionId = "REJECT_INCOMING_CALL"
     private let notificationIdKey = "notificationId"
 
     var canUseUserNotifications: Bool {
@@ -42,7 +44,18 @@ final class NotificationCenterManager: NSObject, UNUserNotificationCenterDelegat
             intentIdentifiers: [],
             options: []
         )
-        center.setNotificationCategories([category])
+        let rejectCallAction = UNNotificationAction(
+            identifier: rejectCallActionId,
+            title: "挂断",
+            options: [.destructive]
+        )
+        let callCategory = UNNotificationCategory(
+            identifier: callCategoryId,
+            actions: [rejectCallAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([category, callCategory])
 
         requestAuthorizationAndRefresh()
     }
@@ -93,11 +106,57 @@ final class NotificationCenterManager: NSObject, UNUserNotificationCenterDelegat
 
     func post(item: ReceivedNotificationItem) {
         let title = item.displayTitle
+        // 无论系统通知横幅是否被勿扰/重签拦截，均弹出应用内顶部浮动提示条兜底
+        AppState.shared.showToastBanner(item)
+
         guard canUseUserNotifications else {
             postFallbackNotification(title: title, body: item.text)
             return
         }
 
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] settings in
+            guard let self else { return }
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                AppState.shared.setNotificationAuthStatus(.authorized)
+                self.enqueueUserNotification(center: center, item: item, title: title)
+
+            case .notDetermined:
+                AppState.shared.setNotificationAuthStatus(.notDetermined)
+                AppLog.shared.append("系统通知权限尚未确认，正在重新请求授权…")
+                center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, error in
+                    guard let self else { return }
+                    if let error {
+                        AppLog.shared.append("请求系统通知权限失败（\(error.localizedDescription)），已降级为系统脚本弹窗")
+                        self.postFallbackNotification(title: title, body: item.text)
+                    } else if granted {
+                        AppState.shared.setNotificationAuthStatus(.authorized)
+                        self.enqueueUserNotification(center: center, item: item, title: title)
+                    } else {
+                        AppState.shared.setNotificationAuthStatus(.denied)
+                        AppLog.shared.append("系统通知权限未授予，已降级为系统脚本弹窗")
+                        self.postFallbackNotification(title: title, body: item.text)
+                    }
+                }
+
+            case .denied:
+                AppState.shared.setNotificationAuthStatus(.denied)
+                AppLog.shared.append("macOS 系统通知权限未开启（可在 系统设置 -> 通知 -> MacToAndroid 开启），已自动降级弹出提示")
+                self.postFallbackNotification(title: title, body: item.text)
+
+            @unknown default:
+                AppState.shared.setNotificationAuthStatus(.unknown)
+                self.postFallbackNotification(title: title, body: item.text)
+            }
+        }
+    }
+
+    private func enqueueUserNotification(
+        center: UNUserNotificationCenter,
+        item: ReceivedNotificationItem,
+        title: String
+    ) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = item.text
@@ -116,9 +175,10 @@ final class NotificationCenterManager: NSObject, UNUserNotificationCenterDelegat
             content: content,
             trigger: nil
         )
-        UNUserNotificationCenter.current().add(request) { error in
+        center.add(request) { [weak self] error in
             if let error {
-                AppLog.shared.append("弹出系统通知失败：\(error.localizedDescription)")
+                AppLog.shared.append("弹出原生系统通知失败（\(error.localizedDescription)），已降级为系统脚本弹窗")
+                self?.postFallbackNotification(title: title, body: item.text)
             }
         }
     }
@@ -141,6 +201,43 @@ final class NotificationCenterManager: NSObject, UNUserNotificationCenterDelegat
             trigger: nil
         )
         UNUserNotificationCenter.current().add(request) { _ in }
+    }
+
+    /// 手机有新来电时弹出 macOS 原生通知横幅（唯一 ID + 权限检查与降级兜底，即使主窗口关闭仅留菜单栏也能及时看到）。
+    func postIncomingCallAlert(caller: String, fromDevice: String) {
+        let title = "手机来电 · \(fromDevice)"
+        let body = "\(caller) 正在来电，点击可挂断或远程接听。"
+        guard canUseUserNotifications else {
+            postFallbackNotification(title: title, body: body)
+            return
+        }
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] settings in
+            guard let self else { return }
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                let content = UNMutableNotificationContent()
+                content.title = title
+                content.body = body
+                content.sound = .default
+                content.categoryIdentifier = self.callCategoryId
+                content.userInfo = ["isIncomingCall": true]
+                let request = UNNotificationRequest(
+                    identifier: "incoming-call-\(UUID().uuidString)",
+                    content: content,
+                    trigger: nil
+                )
+                center.add(request) { [weak self] error in
+                    if let error {
+                        AppLog.shared.append("弹出来电系统通知失败（\(error.localizedDescription)），已降级提示")
+                        self?.postFallbackNotification(title: title, body: body)
+                    }
+                }
+            default:
+                AppLog.shared.append("系统通知未授权，来电提醒已降级为系统脚本弹窗")
+                self.postFallbackNotification(title: title, body: body)
+            }
+        }
     }
 
     // MARK: - UNUserNotificationCenterDelegate
@@ -167,6 +264,33 @@ final class NotificationCenterManager: NSObject, UNUserNotificationCenterDelegat
             text: (userInfo["text"] as? String) ?? response.notification.request.content.body,
             receivedAt: response.notification.date
         )
+
+        if response.actionIdentifier == rejectCallActionId {
+            PhoneCommandClient.shared.sendCallAction("reject") { result in
+                if case .success = result {
+                    AppState.shared.markActiveCallRejected()
+                    AppLog.shared.append("已从系统通知横幅挂断来电")
+                } else if case .failure(let err) = result {
+                    AppState.shared.activeCallActionError = err.localizedDescription
+                    AppLog.shared.append("从系统通知横幅挂断失败：\(err.localizedDescription)")
+                }
+            }
+            completionHandler()
+            return
+        }
+
+        if (userInfo["isIncomingCall"] as? Bool) == true {
+            DispatchQueue.main.async {
+                NSApplication.shared.setActivationPolicy(.regular)
+                NSApplication.shared.activate(ignoringOtherApps: true)
+                if let window = NSApplication.shared.windows.first(where: { $0.canBecomeMain }) ?? NSApplication.shared.windows.first {
+                    window.makeKeyAndOrderFront(nil)
+                }
+                AppState.shared.selectedTab = .phone
+            }
+            completionHandler()
+            return
+        }
 
         if response.actionIdentifier == copyActionId {
             DispatchQueue.main.async {

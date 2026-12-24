@@ -40,11 +40,25 @@ final class MessageListener {
         listener = nil
     }
 
+    private let readTimeoutSeconds: TimeInterval = 15
+    private let maxLineBytes = 64 * 1024
+
     private func handle(connection: NWConnection) {
+        let timeoutWork = DispatchWorkItem { [weak connection] in
+            AppLog.shared.append("消息连接读取超时（\(Int(self.readTimeoutSeconds))s），已自动断开")
+            connection?.cancel()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + readTimeoutSeconds, execute: timeoutWork)
+
         connection.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
-            if case .ready = state {
-                self.receiveLine(on: connection, buffer: Data())
+            switch state {
+            case .ready:
+                self.receiveLine(on: connection, buffer: Data(), timeoutWork: timeoutWork)
+            case .failed, .cancelled:
+                timeoutWork.cancel()
+            default:
+                break
             }
         }
         connection.start(queue: .main)
@@ -52,23 +66,31 @@ final class MessageListener {
 
     /// 按行读取（以 `\n` 结尾）：一收到换行符就立即路由处理，不能等 `isComplete`（TCP FIN），
     /// 否则客户端在握手时发完 `\n` 等待回包、服务端却在等对端关闭连接，会造成双端死锁超时。
-    private func receiveLine(on connection: NWConnection, buffer: Data) {
+    private func receiveLine(on connection: NWConnection, buffer: Data, timeoutWork: DispatchWorkItem) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             var newBuffer = buffer
             if let data, !data.isEmpty {
                 newBuffer.append(data)
             }
+            if newBuffer.count > self.maxLineBytes {
+                timeoutWork.cancel()
+                AppLog.shared.append("消息内容超出单行上限（64 KB），已主动断开连接")
+                connection.cancel()
+                return
+            }
             if let newlineIdx = newBuffer.firstIndex(of: 0x0A) {
+                timeoutWork.cancel()
                 let lineData = Data(newBuffer[..<newlineIdx])
                 self.route(data: lineData, peerHost: Protocol.extractHost(from: connection.endpoint), connection: connection)
                 return
             }
             if isComplete || error != nil {
+                timeoutWork.cancel()
                 self.route(data: newBuffer, peerHost: Protocol.extractHost(from: connection.endpoint), connection: connection)
                 return
             }
-            self.receiveLine(on: connection, buffer: newBuffer)
+            self.receiveLine(on: connection, buffer: newBuffer, timeoutWork: timeoutWork)
         }
     }
 
@@ -81,9 +103,18 @@ final class MessageListener {
         }
         let trimmed = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if Protocol.peekType(trimmed) == Protocol.typeHandshake {
+        switch Protocol.peekType(trimmed) {
+        case Protocol.typeHandshake:
             handleHandshake(raw: trimmed, peerHost: peerHost, connection: connection)
-        } else {
+        case Protocol.typeHeartbeat:
+            handleHeartbeat(raw: trimmed, peerHost: peerHost, connection: connection)
+        case Protocol.typeClipboardSync:
+            handleClipboardSync(raw: trimmed)
+            connection.cancel()
+        case Protocol.typeCallEvent:
+            handleCallEvent(raw: trimmed, peerHost: peerHost)
+            connection.cancel()
+        default:
             decodeAndNotify(data: data, peerHost: peerHost)
             connection.cancel()
         }
@@ -191,7 +222,7 @@ final class MessageListener {
         let response = HandshakeResponse(
             status: status,
             macName: AppState.shared.hostName,
-            capabilities: ["message", "notification", "file"],
+            capabilities: ["message", "notification", "file", "heartbeat", "device_status", "clipboard", "call_control"],
             authToken: authToken,
             reason: reason
         )
@@ -204,6 +235,114 @@ final class MessageListener {
         connection.send(content: responseText.data(using: .utf8), completion: .contentProcessed { _ in
             connection.cancel()
         })
+    }
+
+    private func handleHeartbeat(raw: String, peerHost: String?, connection: NWConnection) {
+        guard let jsonData = raw.data(using: .utf8),
+              let request = try? JSONDecoder().decode(HeartbeatRequest.self, from: jsonData) else {
+            connection.cancel()
+            return
+        }
+
+        guard TrustStore.shared.isTrusted(deviceId: request.deviceId, token: request.authToken) else {
+            sendHeartbeatResponse(
+                on: connection,
+                status: "unauthorized",
+                seq: request.seq,
+                echoSentAtMillis: request.sentAtMillis,
+                reason: "设备未信任或令牌已失效"
+            )
+            return
+        }
+
+        AppState.shared.recordHeartbeat(request, peerHost: peerHost)
+        let pendingClip = AppState.shared.consumePendingClipboard()
+        if let pendingClip {
+            AppState.shared.recordClipboardItem(
+                text: pendingClip.text,
+                direction: .outgoing,
+                fromDevice: AppState.shared.hostName
+            )
+            AppLog.shared.append("已通过心跳兜底通道同步剪贴板到手机（\(pendingClip.text.count) 字）")
+        }
+        sendHeartbeatResponse(
+            on: connection,
+            status: "ok",
+            seq: request.seq,
+            echoSentAtMillis: request.sentAtMillis,
+            reason: nil,
+            pendingClipboard: pendingClip
+        )
+    }
+
+    private func sendHeartbeatResponse(
+        on connection: NWConnection,
+        status: String,
+        seq: Int,
+        echoSentAtMillis: Int64,
+        reason: String?,
+        pendingClipboard: ClipboardSyncMessage? = nil
+    ) {
+        let response = HeartbeatResponse(
+            status: status,
+            seq: seq,
+            echoSentAtMillis: echoSentAtMillis,
+            reason: reason,
+            pendingClipboard: pendingClipboard
+        )
+        guard let responseData = try? JSONEncoder().encode(response),
+              var responseText = String(data: responseData, encoding: .utf8) else {
+            connection.cancel()
+            return
+        }
+        responseText += "\n"
+        connection.send(content: responseText.data(using: .utf8), completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+
+    private func handleClipboardSync(raw: String) {
+        guard let data = raw.data(using: .utf8),
+              let msg = try? JSONDecoder().decode(ClipboardSyncMessage.self, from: data) else {
+            return
+        }
+        guard TrustStore.shared.isTrusted(deviceId: msg.deviceId, token: msg.authToken) else {
+            AppLog.shared.append("已拦截来自未信任设备的剪贴板同步（\(msg.fromDevice)）")
+            return
+        }
+        ClipboardSyncService.shared.applyIncomingFromPhone(msg)
+    }
+
+    private func handleCallEvent(raw: String, peerHost: String?) {
+        guard let data = raw.data(using: .utf8),
+              let msg = try? JSONDecoder().decode(CallEventMessage.self, from: data) else {
+            return
+        }
+        guard TrustStore.shared.isTrusted(deviceId: msg.deviceId, token: msg.authToken) else {
+            AppLog.shared.append("已拦截来自未信任设备的来电事件（\(msg.fromDevice)）")
+            return
+        }
+        let wasAlreadyRinging = (AppState.shared.activeCall != nil)
+        AppState.shared.recordCallEvent(msg, peerHost: peerHost)
+        if msg.state == "ringing" {
+            let caller: String
+            if let name = msg.contactName, !name.isEmpty,
+               let num = msg.phoneNumber, !num.isEmpty {
+                caller = "\(name)（\(num)）"
+            } else if let name = msg.contactName, !name.isEmpty {
+                caller = name
+            } else if let num = msg.phoneNumber, !num.isEmpty {
+                caller = num
+            } else {
+                caller = "未知来电"
+            }
+            if !wasAlreadyRinging || caller != "未知来电" {
+                NotificationCenterManager.shared.postIncomingCallAlert(caller: caller, fromDevice: msg.fromDevice)
+            }
+            DispatchQueue.main.async {
+                NSApplication.shared.activate(ignoringOtherApps: true)
+            }
+        }
     }
 
     private func decodeAndNotify(data: Data, peerHost: String?) {
