@@ -34,9 +34,9 @@ struct SidebarView: View {
     private func badgeCount(for tab: SidebarTab) -> Int {
         switch tab {
         case .notifications:
-            return state.notifications.count
+            return state.unreadNotificationCount
         case .messages:
-            return state.smsNotifications.count
+            return state.unreadSmsCount
         default:
             return 0
         }
@@ -108,29 +108,54 @@ private struct SidebarNavRow: View {
 private struct SidebarStatusFooter: View {
     @ObservedObject var state: AppState
 
+    private var isBluetoothMode: Bool {
+        state.preferredTransportMode == .bluetoothOnly
+    }
+
+    private var isActiveModeReady: Bool {
+        isBluetoothMode ? state.bluetoothServerReady : (state.discoveryReady && state.messageReady)
+    }
+
+    private var modeBadgeText: String {
+        isBluetoothMode ? "蓝牙模式" : "局域网模式"
+    }
+
+    private var isBluetoothError: Bool {
+        isBluetoothMode && !state.bluetoothServerReady
+    }
+
     private var dotColor: Color {
+        if isBluetoothError {
+            return DesignTokens.danger
+        }
         switch state.connectionStatus {
         case .connected:
             return DesignTokens.success
         case .offline:
             return DesignTokens.warning
         case .unpaired:
-            return (state.discoveryReady && state.messageReady) ? DesignTokens.primary : DesignTokens.warning
+            return isActiveModeReady ? DesignTokens.primary : DesignTokens.warning
         }
     }
 
     private var titleText: String {
+        if isBluetoothError {
+            return "蓝牙未就绪"
+        }
         switch state.connectionStatus {
         case .connected:
             return "已连接"
         case .offline:
             return "设备已离线"
         case .unpaired:
-            return (state.discoveryReady && state.messageReady) ? "等待连接" : "服务初始化中"
+            return isActiveModeReady ? "等待连接" : "服务初始化中"
         }
     }
 
     private var subtitleText: String {
+        if isBluetoothError {
+            return "点击检查蓝牙隐私授权"
+        }
         switch state.connectionStatus {
         case .connected:
             return "\(state.lastConnectedDevice ?? "手机") · \(state.connectionTransport.rawValue)"
@@ -141,13 +166,18 @@ private struct SidebarStatusFooter: View {
             }
             return "\(device) · 等待重连"
         case .unpaired:
-            return "通过 Wi-Fi 局域网监听"
+            return isBluetoothMode ? "蓝牙 RFCOMM 监听中" : "Wi-Fi 局域网监听中"
         }
     }
 
     var body: some View {
         Button {
-            state.selectedTab = .devices
+            if isBluetoothError {
+                state.selectedTab = .settings
+                state.settingsSubTab = .general
+            } else {
+                state.selectedTab = .devices
+            }
         } label: {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -158,6 +188,15 @@ private struct SidebarStatusFooter: View {
                         Text(titleText)
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(DesignTokens.textPrimary)
+                        Text(modeBadgeText)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(isBluetoothMode ? DesignTokens.primary : DesignTokens.textSecondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                (isBluetoothMode ? DesignTokens.primary : DesignTokens.textSecondary).opacity(0.12),
+                                in: Capsule()
+                            )
                     }
                     Text(subtitleText)
                         .font(.system(size: 11))

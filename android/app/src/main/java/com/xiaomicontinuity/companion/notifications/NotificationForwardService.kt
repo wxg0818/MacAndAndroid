@@ -44,7 +44,7 @@ class NotificationForwardService : NotificationListenerService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val messenger = WifiMessenger()
     private val recentFingerprints = ConcurrentHashMap<String, Long>()
-    private val activeCallNotificationKey = AtomicReference<String?>(null)
+    private val activeCallNotificationKeys = ConcurrentHashMap.newKeySet<String>()
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -86,14 +86,9 @@ class NotificationForwardService : NotificationListenerService() {
             return
         }
 
-        val target = store.lastConnected()
-        if (target == null) {
-            AppLogger.log(applicationContext, "NotifySvc", "跳过转发（未记住目标 Mac）pkg=$pkg")
-            return
-        }
-        val token = target.authToken
+        val token = store.activeAuthToken()
         if (token.isNullOrBlank()) {
-            AppLogger.log(applicationContext, "NotifySvc", "跳过转发（缺少 authToken，请重新配对）pkg=$pkg target=${target.ipAddress}")
+            AppLogger.log(applicationContext, "NotifySvc", "跳过转发（未配对或缺少 authToken）pkg=$pkg")
             return
         }
 
@@ -178,25 +173,26 @@ class NotificationForwardService : NotificationListenerService() {
                     AppLogger.log(
                         applicationContext,
                         "NotifySvc",
-                        "准备转发 pkg=$pkg app=$appName src=$srcTag bodyLen=${finalBody.length} -> ${target.ipAddress}:${Protocol.MESSAGE_PORT}"
+                        "准备转发 pkg=$pkg app=$appName src=$srcTag bodyLen=${finalBody.length}"
                     )
-                    val res = runCatching {
-                        val address = InetAddress.getByName(target.ipAddress)
-                        messenger.send(
-                            targetAddress = address,
-                            fromDevice = fromDevice,
-                            text = finalBody.ifBlank { finalTitle },
-                            deviceId = deviceId,
-                            authToken = token,
-                            type = Protocol.TYPE_NOTIFICATION,
-                            appName = appName,
-                            title = finalTitle.ifBlank { null }
-                        ).getOrThrow()
-                    }
+                    val msgJson = Protocol.ChatMessage(
+                        type = Protocol.TYPE_NOTIFICATION,
+                        deviceId = deviceId,
+                        authToken = token,
+                        fromDevice = fromDevice,
+                        appName = appName,
+                        title = finalTitle.ifBlank { null },
+                        text = finalBody.ifBlank { finalTitle },
+                        sentAtMillis = System.currentTimeMillis()
+                    ).toJson()
+                    val res = com.xiaomicontinuity.companion.transport.TransportRouter.sendOneWayJson(
+                        applicationContext,
+                        msgJson
+                    )
                     if (res.isSuccess) {
-                        AppLogger.log(applicationContext, "NotifySvc", "转发成功 pkg=$pkg src=$srcTag -> ${target.ipAddress}")
+                        AppLogger.log(applicationContext, "NotifySvc", "转发成功 pkg=$pkg src=$srcTag (${res.getOrNull()?.label})")
                     } else {
-                        AppLogger.log(applicationContext, "NotifySvc", "转发失败 pkg=$pkg -> ${target.ipAddress}", res.exceptionOrNull())
+                        AppLogger.log(applicationContext, "NotifySvc", "转发失败 pkg=$pkg", res.exceptionOrNull())
                     }
                 }
                 return
@@ -219,27 +215,28 @@ class NotificationForwardService : NotificationListenerService() {
         AppLogger.log(
             applicationContext,
             "NotifySvc",
-            "准备转发 pkg=$pkg app=$appName src=$sourceField bodyLen=${body.length} -> ${target.ipAddress}:${Protocol.MESSAGE_PORT}"
+            "准备转发 pkg=$pkg app=$appName src=$sourceField bodyLen=${body.length}"
         )
 
         serviceScope.launch {
-            val result = runCatching {
-                val address = InetAddress.getByName(target.ipAddress)
-                messenger.send(
-                    targetAddress = address,
-                    fromDevice = fromDevice,
-                    text = body.ifBlank { title },
-                    deviceId = deviceId,
-                    authToken = token,
-                    type = Protocol.TYPE_NOTIFICATION,
-                    appName = appName,
-                    title = title.ifBlank { null }
-                ).getOrThrow()
-            }
+            val msgJson = Protocol.ChatMessage(
+                type = Protocol.TYPE_NOTIFICATION,
+                deviceId = deviceId,
+                authToken = token,
+                fromDevice = fromDevice,
+                appName = appName,
+                title = title.ifBlank { null },
+                text = body.ifBlank { title },
+                sentAtMillis = System.currentTimeMillis()
+            ).toJson()
+            val result = com.xiaomicontinuity.companion.transport.TransportRouter.sendOneWayJson(
+                applicationContext,
+                msgJson
+            )
             if (result.isSuccess) {
-                AppLogger.log(applicationContext, "NotifySvc", "转发成功 pkg=$pkg -> ${target.ipAddress}")
+                AppLogger.log(applicationContext, "NotifySvc", "转发成功 pkg=$pkg (${result.getOrNull()?.label})")
             } else {
-                AppLogger.log(applicationContext, "NotifySvc", "转发失败 pkg=$pkg -> ${target.ipAddress}", result.exceptionOrNull())
+                AppLogger.log(applicationContext, "NotifySvc", "转发失败 pkg=$pkg", result.exceptionOrNull())
             }
         }
     }
@@ -366,9 +363,11 @@ class NotificationForwardService : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         super.onNotificationRemoved(sbn)
         if (sbn == null) return
-        if (activeCallNotificationKey.compareAndSet(sbn.key, null)) {
-            clearCachedCallActions()
-            sendCallEventToMac(state = "idle", phoneNumber = null, contactName = null)
+        if (activeCallNotificationKeys.remove(sbn.key)) {
+            if (activeCallNotificationKeys.isEmpty()) {
+                clearCachedCallActions()
+                sendCallEventToMac(state = "idle", phoneNumber = null, contactName = null)
+            }
         }
     }
 
@@ -398,10 +397,25 @@ class NotificationForwardService : NotificationListenerService() {
             combined.contains("通话中") ||
             combined.contains("ongoing call")
 
-        val isMissed = combined.contains("未接来电") || combined.contains("missed call")
-        if (isMissed) {
-            // 未接来电作为普通通知转发，同时结束响铃状态
-            if (activeCallNotificationKey.getAndSet(null) != null) {
+        val isEndedOrMissed = combined.contains("未接来电") ||
+            combined.contains("missed call") ||
+            combined.contains("已取消") ||
+            combined.contains("已挂断") ||
+            combined.contains("通话结束") ||
+            combined.contains("通话已结束") ||
+            combined.contains("未接听") ||
+            combined.contains("已拒绝") ||
+            combined.contains("对方忙") ||
+            combined.contains("canceled") ||
+            combined.contains("cancelled") ||
+            combined.contains("declined") ||
+            combined.contains("call ended")
+
+        if (isEndedOrMissed) {
+            val hadActive = activeCallNotificationKeys.remove(sbn.key) || activeCallNotificationKeys.isNotEmpty()
+            activeCallNotificationKeys.clear()
+            clearCachedCallActions()
+            if (hadActive) {
                 sendCallEventToMac(state = "idle", phoneNumber = null, contactName = null)
             }
             return
@@ -409,10 +423,10 @@ class NotificationForwardService : NotificationListenerService() {
 
         val callState = if (isAnswered) "offhook" else "ringing"
         if (callState == "ringing") {
-            activeCallNotificationKey.set(sbn.key)
+            activeCallNotificationKeys.add(sbn.key)
             cacheCallNotificationActions(notification)
         } else {
-            activeCallNotificationKey.compareAndSet(sbn.key, null)
+            activeCallNotificationKeys.remove(sbn.key)
             clearCachedCallActions()
         }
 
@@ -432,32 +446,29 @@ class NotificationForwardService : NotificationListenerService() {
 
     private fun sendCallEventToMac(state: String, phoneNumber: String?, contactName: String?) {
         val store = ConnectionStore(applicationContext)
-        val target = store.lastConnected() ?: return
-        val token = target.authToken?.takeIf { it.isNotBlank() } ?: return
+        val token = store.activeAuthToken() ?: return
         val deviceId = store.deviceId()
         val fromDevice = DeviceStatusCollector.friendlyDeviceName(applicationContext)
 
         serviceScope.launch {
-            runCatching {
-                val event = Protocol.CallEventMessage(
-                    deviceId = deviceId,
-                    authToken = token,
-                    fromDevice = fromDevice,
-                    state = state,
-                    phoneNumber = phoneNumber,
-                    contactName = contactName,
-                    timestampMillis = System.currentTimeMillis()
-                )
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress(target.ipAddress, Protocol.MESSAGE_PORT), 3_000)
-                    socket.soTimeout = 3_000
-                    val out = socket.getOutputStream()
-                    out.write((event.toJson() + "\n").toByteArray(Charsets.UTF_8))
-                    out.flush()
-                }
-                AppLogger.log(applicationContext, "NotifySvc", "已通过通知通道转发来电事件 state=$state -> ${target.ipAddress}")
-            }.onFailure { err ->
-                AppLogger.log(applicationContext, "NotifySvc", "通知通道转发来电事件失败", err)
+            val event = Protocol.CallEventMessage(
+                deviceId = deviceId,
+                authToken = token,
+                fromDevice = fromDevice,
+                state = state,
+                phoneNumber = phoneNumber,
+                contactName = contactName,
+                timestampMillis = System.currentTimeMillis()
+            )
+            val res = com.xiaomicontinuity.companion.transport.TransportRouter.sendOneWayJson(
+                applicationContext,
+                event.toJson(),
+                3_000
+            )
+            if (res.isSuccess) {
+                AppLogger.log(applicationContext, "NotifySvc", "已通过通知通道转发来电事件 state=$state (${res.getOrNull()?.label})")
+            } else {
+                AppLogger.log(applicationContext, "NotifySvc", "通知通道转发来电事件失败", res.exceptionOrNull())
             }
         }
     }

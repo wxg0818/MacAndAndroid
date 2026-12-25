@@ -4,6 +4,49 @@
 
 ---
 
+## [v0.0.3] - 2026-12-25（对比 `v0.0.2`）
+
+> 新增**经典蓝牙 RFCOMM（SPP）无网直连通道**与「局域网 Wi-Fi / 蓝牙直连」两档互斥连接模式，支持蓝牙通知/短信/来电/剪贴板同步与 20 MB 内压缩文件传输，并完善双端后台保活、通知未读态管理与日志导出能力。
+
+### 电脑端（macOS · `MacToAndroid`）
+
+#### 新增 (Added)
+- **经典蓝牙 RFCOMM（SPP）常驻服务端**：接入 `IOBluetooth` 框架，新增 `BluetoothRfcommServer` 与流式二进制帧编解码器 `BluetoothFrameCodec`（5 字节头，支持 JSON / 文件头 / 文件分片 / 回执），实现自定义 UUID SDP 服务发布、MTU 分片串行异步写入队列、休眠唤醒恢复与退出前同步注销。
+- **蓝牙文件接收与压缩加速**：支持经经典蓝牙接收 Android 发送的文件（单文件上限 20 MB），支持 zlib/Deflate 分片流式解压与 `.btpart` 原子落盘。
+- **连接方式偏好与互斥启停**：在「设置」中新增「连接方式偏好」分段切换（`局域网 Wi-Fi` / `蓝牙直连`），切换时严格互斥启停局域网端口监听与蓝牙 RFCOMM 服务；蓝牙权限异常时提供一键跳转「蓝牙隐私设置」与「重试启动」。
+- **通知/短信未读状态管理**：为通知与短信新增已读/未读追踪，切换至对应页面或打开详情自动标已读；侧边栏与首页 6 宫格角标改为精确未读数（超 99 显示 `99+`），通知列表新增未读蓝点标识。
+- **运行日志一键复制与导出**：在「高级诊断」页新增「复制日志」与「导出日志（`.log.txt`）」功能，并补充蓝牙 RFCOMM 服务状态行、蓝牙 MAC 地址与最近心跳通道展示。
+
+#### 优化 (Optimized)
+- **统一业务消息分发架构**：新增 `MessageDispatcher` 抽离原 `MessageListener` 中的鉴权、握手、心跳、通知、短信、剪贴板与来电处理逻辑，供 TCP 与经典蓝牙共用；`PhoneCommandClient` 支持按连接模式经蓝牙下发剪贴板与来电控制指令。
+- **跨通道信任凭证互通**：`TrustStore` 新增记录设备蓝牙 MAC 地址，Wi-Fi 与蓝牙共享设备信任关系与 `authToken` 免密重连。
+- **侧边栏与菜单栏双模式反馈**：补充 `蓝牙模式` / `局域网模式` 状态徽标，蓝牙未就绪时在侧边栏底部展示红色告警并支持点击直达设置页。
+- **蓝牙权限声明与稳定代码签名**：`Info.plist` 新增 `NSBluetoothAlwaysUsageDescription`；打包脚本优先选用本地/开发者代码签名证书（如 `MacToAndroid Local Dev`），降低重装后 macOS 蓝牙权限重置概率。
+
+#### 修复 (Fixed)
+- **来电悬浮横幅防卡死**：新增 60 秒无续报自动收起机制与设备离线自动清理，修复空号码场景下的来电人显示格式。
+
+---
+
+### 手机端（Android · `AndroidToMac`）
+
+#### 新增 (Added)
+- **经典蓝牙 RFCOMM（SPP）客户端**：新增 `BluetoothRfcommClient`、`BluetoothFrameCodec` 与全双工 `reqId` 请求-回包匹配机制，支持读取已配对设备 + 主动扫描附近设备、基于设备类型（CoD）与名称优先识别电脑/Mac、未配对设备一键拉起系统配对（`createBond`）并自动建连，以及持有 Token 时的断线指数退避自动重连。
+- **蓝牙文件传输与智能压缩**：`FileTransferManager` 新增蓝牙通道发送用户自选文件（SAF）及开发诊断日志（单文件上限 20 MB），对非已压缩格式自动启用 RFC 1951 裸 Deflate 压缩加速。
+- **统一传输路由与双模式切换**：新增 `TransportPreference`、`TransportRouter` 与 `CommandExecutor`，将通知、短信、来电、剪贴板、心跳及反向指令统一收口至路由层；设置页新增「连接方式偏好」卡片，实现 `局域网 Wi-Fi` / `蓝牙直连` 严格隔离，并在 `ConnectionStore` 中同步跨通道 `authToken`。
+- **蓝牙前台保活与国产 ROM 省电直达**：新增 `connectedDevice` 类型前台服务 `BluetoothForegroundService` 防止息屏回收蓝牙 Socket；新增 `KeepAliveHelper` 与包可见性 `<queries>` 声明，支持设置页一键精准跳转小米（HyperOS/MIUI）、华为/荣耀、OPPO/一加、vivo/iQOO 省电策略与系统电池优化白名单。
+- **蓝牙主舞台动效与设备卡片**：新增 `BluetoothUiCards` 与 `LuminousFlowRing` 浅色冰蓝 60 格刻度流光圆环加载动效，连接完成后以液面落差回弹过渡为已连接主卡；优先置顶电脑设备、折叠非电脑蓝牙设备，并内置配对诊断日志折叠面板。
+
+#### 优化 (Optimized)
+- **前台剪贴板监听与蓝牙补推**：在 `MainActivity` 注册前台 `OnPrimaryClipChangedListener`，适配 HyperOS / Android 14–15 焦点延迟增加 220ms 补读，并在蓝牙建连/重连成功后自动补推当前剪贴板。
+- **多页面双模式适配**：顶栏状态、首页主舞台（蓝牙模式隐藏手动 IP 折叠卡）、文件互传页与开发日志一键发送全面适配蓝牙与局域网模式。
+
+#### 修复 (Fixed)
+- **来电结束状态识别增强**：`NotificationForwardService` 将来电通知追踪升级为多 Key 集合，并扩充“已取消 / 已挂断 / 通话结束 / 已拒绝 / 对方忙 / declined / call ended”等结束态关键词，减少来电横幅残留。
+- **心跳鉴权失效清理**：`HeartbeatManager` 在蓝牙模式仅于已建连时发送心跳，收到 `unauthorized` 时主动清理失效 Token 并停止后台无效重连。
+
+---
+
 ## [v0.0.2] - 2026-12-24（对比 `v0.0.1`）
 
 > 协议版本升级至 **v3**，新增反向指令通道 `TCP 38902`，实现心跳保活与设备状态同步、来电提醒与远程挂断/接听、双向剪贴板同步、短信正文直读与双端全新 UI 重构。

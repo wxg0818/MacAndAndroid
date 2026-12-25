@@ -62,6 +62,7 @@ final class FileTransferService {
 
     func start() {
         ensureReceiveDirectory()
+        guard listener == nil else { return }
         do {
             let port = NWEndpoint.Port(rawValue: Protocol.filePort)!
             let listener = try NWListener(using: .tcp, on: port)
@@ -88,8 +89,14 @@ final class FileTransferService {
     }
 
     func stop() {
+        guard listener != nil else {
+            AppState.shared.setFileServerReady(false)
+            return
+        }
         listener?.cancel()
         listener = nil
+        AppState.shared.setFileServerReady(false)
+        AppLog.shared.append("文件传输服务已停止")
     }
 
     func ensureReceiveDirectory() {
@@ -523,7 +530,7 @@ final class FileTransferService {
         })
     }
 
-    private func sanitizeFileName(_ raw: String) -> String {
+    func sanitizeFileName(_ raw: String) -> String {
         let base = URL(fileURLWithPath: raw).lastPathComponent
         let cleaned = base.replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "\\", with: "_")
@@ -531,7 +538,7 @@ final class FileTransferService {
         return cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "received_file" : cleaned
     }
 
-    private func uniqueDestinationURL(for fileName: String) -> URL {
+    func uniqueDestinationURL(for fileName: String) -> URL {
         let baseURL = receiveDirectory.appendingPathComponent(fileName)
         if !FileManager.default.fileExists(atPath: baseURL.path) {
             return baseURL

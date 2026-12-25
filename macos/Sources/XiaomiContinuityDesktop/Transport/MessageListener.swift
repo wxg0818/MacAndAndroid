@@ -6,10 +6,13 @@ import Network
 ///
 /// 这是本 Demo 要验证的核心效果：手机发出的消息，能不能送达 Mac 并让用户在系统层面看到提示。
 final class MessageListener {
+    static let shared = MessageListener()
+
     private var listener: NWListener?
 
     func start() {
         NotificationCenterManager.shared.start()
+        guard listener == nil else { return }
         do {
             let port = NWEndpoint.Port(rawValue: Protocol.messagePort)!
             let listener = try NWListener(using: .tcp, on: port)
@@ -36,8 +39,14 @@ final class MessageListener {
     }
 
     func stop() {
+        guard listener != nil else {
+            AppState.shared.setMessageReady(false)
+            return
+        }
         listener?.cancel()
         listener = nil
+        AppState.shared.setMessageReady(false)
+        AppLog.shared.append("消息服务已停止")
     }
 
     private let readTimeoutSeconds: TimeInterval = 15
@@ -94,8 +103,7 @@ final class MessageListener {
         }
     }
 
-    /// 按消息的 "type" 字段分流：握手包需要写回一行 JSON 回应后再关闭连接；
-    /// 普通聊天消息维持原有的"只接收、解析后直接关闭"行为。
+    /// 将收到的一行 JSON 交给统一消息分发器（TCP 与蓝牙 RFCOMM 共用业务逻辑）。
     private func route(data: Data, peerHost: String?, connection: NWConnection) {
         guard !data.isEmpty else {
             connection.cancel()
@@ -103,270 +111,19 @@ final class MessageListener {
         }
         let trimmed = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        switch Protocol.peekType(trimmed) {
-        case Protocol.typeHandshake:
-            handleHandshake(raw: trimmed, peerHost: peerHost, connection: connection)
-        case Protocol.typeHeartbeat:
-            handleHeartbeat(raw: trimmed, peerHost: peerHost, connection: connection)
-        case Protocol.typeClipboardSync:
-            handleClipboardSync(raw: trimmed)
-            connection.cancel()
-        case Protocol.typeCallEvent:
-            handleCallEvent(raw: trimmed, peerHost: peerHost)
-            connection.cancel()
-        default:
-            decodeAndNotify(data: data, peerHost: peerHost)
-            connection.cancel()
-        }
-    }
-
-    private func handleHandshake(raw: String, peerHost: String?, connection: NWConnection) {
-        guard let jsonData = raw.data(using: .utf8),
-              let request = try? JSONDecoder().decode(HandshakeRequest.self, from: jsonData) else {
-            AppLog.shared.append("收到握手包但解析失败，已忽略")
-            connection.cancel()
-            return
-        }
-
-        let effectiveIp = (request.phoneIp.isEmpty || request.phoneIp == "unknown")
-            ? (peerHost ?? "unknown")
-            : request.phoneIp
-        let deviceId = (request.deviceId?.isEmpty == false)
-            ? request.deviceId!
-            : "legacy-\(request.phoneName)-\(effectiveIp)"
-
-        // 1. 已信任设备：校验 Token 通过后直接秒连，不再弹窗打扰
-        if TrustStore.shared.isTrusted(deviceId: deviceId, token: request.authToken) {
-            TrustStore.shared.updateLastSeen(deviceId: deviceId, name: request.phoneName, ip: effectiveIp)
-            AppState.shared.refreshTrustedDevices()
-            AppState.shared.recordHandshake(phoneName: request.phoneName, phoneIp: effectiveIp, filePort: request.filePort)
-            AppLog.shared.append("已信任设备 \(request.phoneName) (\(effectiveIp)) 免密重连成功")
-            sendHandshakeResponse(
-                on: connection,
-                status: "ok",
-                authToken: request.authToken,
-                reason: nil
-            )
-            return
-        }
-
-        // 2. 陌生设备（或信任已被移除）：挂起连接，弹出 Mac 端确认弹窗（30 秒超时）
-        let code = (request.pairingCode?.isEmpty == false) ? request.pairingCode! : "------"
-        AppLog.shared.append("收到新设备连接请求：\(request.phoneName) (\(effectiveIp))，核对码 \(code)，等待用户确认…")
-
-        let pending = PendingPairingRequest(
-            deviceId: deviceId,
-            phoneName: request.phoneName,
-            phoneIp: effectiveIp,
-            filePort: request.filePort,
-            pairingCode: code
-        ) { [weak self] approved, reason in
-            guard let self else {
+        MessageDispatcher.shared.handle(
+            rawLine: trimmed,
+            source: .tcp(host: peerHost),
+            sendReply: { replyJsonData in
+                var out = replyJsonData
+                out.append(0x0A)
+                connection.send(content: out, completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+            },
+            onComplete: {
                 connection.cancel()
-                return
             }
-            if approved {
-                let trusted = TrustStore.shared.trustDevice(
-                    deviceId: deviceId,
-                    name: request.phoneName,
-                    ip: effectiveIp
-                )
-                AppState.shared.refreshTrustedDevices()
-                AppState.shared.recordHandshake(
-                    phoneName: request.phoneName,
-                    phoneIp: effectiveIp,
-                    filePort: request.filePort
-                )
-                AppLog.shared.append("已信任并允许设备连接：\(request.phoneName) (\(effectiveIp))")
-                self.sendHandshakeResponse(
-                    on: connection,
-                    status: "ok",
-                    authToken: trusted.token,
-                    reason: nil
-                )
-            } else {
-                let msg = reason ?? "Mac 端拒绝了此次连接请求"
-                AppLog.shared.append("已拒绝设备连接：\(request.phoneName)（\(msg)）")
-                self.sendHandshakeResponse(
-                    on: connection,
-                    status: "rejected",
-                    authToken: nil,
-                    reason: msg
-                )
-            }
-        }
-
-        AppState.shared.presentPairingRequest(pending)
-        NotificationCenterManager.shared.postPairingAlert(phoneName: request.phoneName, pairingCode: code)
-        DispatchQueue.main.async {
-            NSApplication.shared.setActivationPolicy(.regular)
-            NSApplication.shared.activate(ignoringOtherApps: true)
-            if let window = NSApplication.shared.windows.first(where: { $0.canBecomeMain }) ?? NSApplication.shared.windows.first {
-                window.makeKeyAndOrderFront(nil)
-            }
-        }
-
-        // 30 秒未确认自动超时拒绝
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
-            AppState.shared.clearPendingPairing(matching: pending.id)
-            pending.resolve(approved: false, reason: "Mac 端 30 秒内未确认，请重试")
-        }
-    }
-
-    private func sendHandshakeResponse(
-        on connection: NWConnection,
-        status: String,
-        authToken: String?,
-        reason: String?
-    ) {
-        let response = HandshakeResponse(
-            status: status,
-            macName: AppState.shared.hostName,
-            capabilities: ["message", "notification", "file", "heartbeat", "device_status", "clipboard", "call_control"],
-            authToken: authToken,
-            reason: reason
         )
-        guard let responseData = try? JSONEncoder().encode(response),
-              var responseText = String(data: responseData, encoding: .utf8) else {
-            connection.cancel()
-            return
-        }
-        responseText += "\n"
-        connection.send(content: responseText.data(using: .utf8), completion: .contentProcessed { _ in
-            connection.cancel()
-        })
-    }
-
-    private func handleHeartbeat(raw: String, peerHost: String?, connection: NWConnection) {
-        guard let jsonData = raw.data(using: .utf8),
-              let request = try? JSONDecoder().decode(HeartbeatRequest.self, from: jsonData) else {
-            connection.cancel()
-            return
-        }
-
-        guard TrustStore.shared.isTrusted(deviceId: request.deviceId, token: request.authToken) else {
-            sendHeartbeatResponse(
-                on: connection,
-                status: "unauthorized",
-                seq: request.seq,
-                echoSentAtMillis: request.sentAtMillis,
-                reason: "设备未信任或令牌已失效"
-            )
-            return
-        }
-
-        AppState.shared.recordHeartbeat(request, peerHost: peerHost)
-        let pendingClip = AppState.shared.consumePendingClipboard()
-        if let pendingClip {
-            AppState.shared.recordClipboardItem(
-                text: pendingClip.text,
-                direction: .outgoing,
-                fromDevice: AppState.shared.hostName
-            )
-            AppLog.shared.append("已通过心跳兜底通道同步剪贴板到手机（\(pendingClip.text.count) 字）")
-        }
-        sendHeartbeatResponse(
-            on: connection,
-            status: "ok",
-            seq: request.seq,
-            echoSentAtMillis: request.sentAtMillis,
-            reason: nil,
-            pendingClipboard: pendingClip
-        )
-    }
-
-    private func sendHeartbeatResponse(
-        on connection: NWConnection,
-        status: String,
-        seq: Int,
-        echoSentAtMillis: Int64,
-        reason: String?,
-        pendingClipboard: ClipboardSyncMessage? = nil
-    ) {
-        let response = HeartbeatResponse(
-            status: status,
-            seq: seq,
-            echoSentAtMillis: echoSentAtMillis,
-            reason: reason,
-            pendingClipboard: pendingClipboard
-        )
-        guard let responseData = try? JSONEncoder().encode(response),
-              var responseText = String(data: responseData, encoding: .utf8) else {
-            connection.cancel()
-            return
-        }
-        responseText += "\n"
-        connection.send(content: responseText.data(using: .utf8), completion: .contentProcessed { _ in
-            connection.cancel()
-        })
-    }
-
-    private func handleClipboardSync(raw: String) {
-        guard let data = raw.data(using: .utf8),
-              let msg = try? JSONDecoder().decode(ClipboardSyncMessage.self, from: data) else {
-            return
-        }
-        guard TrustStore.shared.isTrusted(deviceId: msg.deviceId, token: msg.authToken) else {
-            AppLog.shared.append("已拦截来自未信任设备的剪贴板同步（\(msg.fromDevice)）")
-            return
-        }
-        ClipboardSyncService.shared.applyIncomingFromPhone(msg)
-    }
-
-    private func handleCallEvent(raw: String, peerHost: String?) {
-        guard let data = raw.data(using: .utf8),
-              let msg = try? JSONDecoder().decode(CallEventMessage.self, from: data) else {
-            return
-        }
-        guard TrustStore.shared.isTrusted(deviceId: msg.deviceId, token: msg.authToken) else {
-            AppLog.shared.append("已拦截来自未信任设备的来电事件（\(msg.fromDevice)）")
-            return
-        }
-        let wasAlreadyRinging = (AppState.shared.activeCall != nil)
-        AppState.shared.recordCallEvent(msg, peerHost: peerHost)
-        if msg.state == "ringing" {
-            let caller: String
-            if let name = msg.contactName, !name.isEmpty,
-               let num = msg.phoneNumber, !num.isEmpty {
-                caller = "\(name)（\(num)）"
-            } else if let name = msg.contactName, !name.isEmpty {
-                caller = name
-            } else if let num = msg.phoneNumber, !num.isEmpty {
-                caller = num
-            } else {
-                caller = "未知来电"
-            }
-            if !wasAlreadyRinging || caller != "未知来电" {
-                NotificationCenterManager.shared.postIncomingCallAlert(caller: caller, fromDevice: msg.fromDevice)
-            }
-            DispatchQueue.main.async {
-                NSApplication.shared.activate(ignoringOtherApps: true)
-            }
-        }
-    }
-
-    private func decodeAndNotify(data: Data, peerHost: String?) {
-        guard !data.isEmpty else { return }
-        do {
-            let trimmed = String(data: data, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard let jsonData = trimmed.data(using: .utf8) else { return }
-            let message = try JSONDecoder().decode(ChatMessage.self, from: jsonData)
-            guard TrustStore.shared.isTrusted(deviceId: message.deviceId, token: message.authToken) else {
-                AppLog.shared.append("已拦截来自未信任设备的消息（\(message.fromDevice)），请先完成配对确认")
-                return
-            }
-            let item = AppState.shared.recordIncomingMessage(
-                fromDevice: message.fromDevice,
-                appName: message.appName,
-                title: message.title,
-                text: message.text,
-                peerHost: peerHost
-            )
-            AppLog.shared.append("收到通知 \(item.displayTitle)：\(message.text)")
-            NotificationCenterManager.shared.post(item: item)
-        } catch {
-            AppLog.shared.append("解析消息失败：\(error.localizedDescription)")
-        }
     }
 }

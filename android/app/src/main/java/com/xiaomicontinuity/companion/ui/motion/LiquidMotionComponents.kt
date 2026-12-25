@@ -56,6 +56,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -811,5 +812,279 @@ private fun MacBookVectorGlyph(
             strokeWidth = stroke,
             cap = StrokeCap.Round
         )
+    }
+}
+
+/**
+ * 方案 B · 浅色冰蓝科技风「流光圆环」加载动效（用于经典蓝牙直连/配对阶段）：
+ * - 清透冰蓝径向微光（与浅色卡片风格一致，无暗黑突兀块）+ 顶部脉冲「正在连接蓝牙 •••」
+ * - 60 格精密外圈刻度环（已扫过刻度点亮为品牌蓝/青色）
+ * - 淡冰蓝底轨 + 钴蓝/电光蓝/霓虹青流光渐变主弧 + 柔和外发光晕
+ * - 弧首炽白星芒（Comet Glow）+ 居中品牌蓝百分比与阶段副标题
+ */
+@Composable
+fun LuminousFlowRing(
+    progress: Float,
+    targetName: String,
+    stageLabel: String,
+    modifier: Modifier = Modifier,
+    showCardFrame: Boolean = false
+) {
+    val clampedTarget = progress.coerceIn(0.05f, 1f)
+    val animatedProgress by animateFloatAsState(
+        targetValue = clampedTarget,
+        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+        label = "luminous_ring_progress"
+    )
+
+    val infinite = rememberInfiniteTransition(label = "luminous_flow_ring")
+    val pulse by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "luminous_pulse"
+    )
+    val glowBreath by infinite.animateFloat(
+        initialValue = 0.84f,
+        targetValue = 1.12f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1350, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "luminous_glow_breath"
+    )
+
+    val percentText = "${(animatedProgress * 100f).toInt().coerceIn(1, 100)}%"
+
+    val containerMod = if (showCardFrame) {
+        modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color(0xFFEEF6FF), Color(0xFFFFFFFF))
+                )
+            )
+            .border(
+                width = 1.dp,
+                color = Color(0xFF2563EB).copy(alpha = 0.16f),
+                shape = RoundedCornerShape(20.dp)
+            )
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+    } else {
+        modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+    }
+
+    Box(
+        modifier = containerMod,
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // 顶部：正在连接蓝牙 •••
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text(
+                    text = "正在连接蓝牙",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = Color(0xFF2563EB),
+                    letterSpacing = 0.5.sp
+                )
+                for (dotIdx in 0..2) {
+                    val phaseDist = ((pulse * 3f) - dotIdx + 3f) % 3f
+                    val dotAlpha = when {
+                        phaseDist < 0.7f -> 1f
+                        phaseDist < 1.4f -> 0.52f
+                        else -> 0.20f
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(4.5.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF2563EB).copy(alpha = dotAlpha))
+                    )
+                }
+            }
+
+            // 中央：流光圆环 Canvas + 居中百分比
+            Box(
+                modifier = Modifier.size(132.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val cx = size.width / 2f
+                    val cy = size.height / 2f
+                    val center = Offset(cx, cy)
+                    val outerRadius = size.minDimension / 2f - 3.dp.toPx()
+                    val ringRadius = outerRadius - 11.dp.toPx()
+                    val strokePx = 8.dp.toPx()
+
+                    // 1. 柔和淡冰蓝径向底光
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color(0xFF2563EB).copy(alpha = 0.11f * glowBreath),
+                                Color(0xFFFFFFFF).copy(alpha = 0f)
+                            ),
+                            center = center,
+                            radius = outerRadius
+                        ),
+                        radius = outerRadius,
+                        center = center
+                    )
+
+                    // 2. 外圈 60 格精密刻度环
+                    val totalTicks = 60
+                    for (i in 0 until totalTicks) {
+                        val isMajor = (i % 5 == 0)
+                        val angleDeg = -90f + i * (360f / totalTicks)
+                        val angleRad = angleDeg * (PI / 180.0)
+                        val cosA = cos(angleRad).toFloat()
+                        val sinA = sin(angleRad).toFloat()
+
+                        val innerTick = ringRadius + strokePx * 0.62f + 1.8.dp.toPx()
+                        val tickLen = if (isMajor) 5.5.dp.toPx() else 3.dp.toPx()
+                        val outerTick = innerTick + tickLen
+
+                        val tickFraction = i.toFloat() / totalTicks.toFloat()
+                        val lit = tickFraction <= animatedProgress
+                        val tickColor = when {
+                            isMajor && lit -> Color(0xFF2563EB).copy(alpha = 0.95f)
+                            lit -> Color(0xFF06B6D4).copy(alpha = 0.78f)
+                            isMajor -> Color(0xFF94A3B8).copy(alpha = 0.55f)
+                            else -> Color(0xFFCBD5E1).copy(alpha = 0.65f)
+                        }
+
+                        drawLine(
+                            color = tickColor,
+                            start = Offset(cx + cosA * innerTick, cy + sinA * innerTick),
+                            end = Offset(cx + cosA * outerTick, cy + sinA * outerTick),
+                            strokeWidth = if (isMajor) 1.4.dp.toPx() else 0.9.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                    }
+
+                    // 3. 浅冰蓝圆形底轨
+                    drawCircle(
+                        color = Color(0xFFE4EEFF),
+                        radius = ringRadius,
+                        center = center,
+                        style = Stroke(width = strokePx)
+                    )
+
+                    // 4. 钴蓝 -> 电光蓝 -> 霓虹青流光渐变主弧
+                    val sweepAngle = (animatedProgress * 360f).coerceIn(8f, 360f)
+                    val arcTopLeft = Offset(cx - ringRadius, cy - ringRadius)
+                    val arcSize = Size(ringRadius * 2f, ringRadius * 2f)
+
+                    rotate(degrees = -90f, pivot = center) {
+                        // 外层柔和青蓝光晕
+                        val glowBrush = Brush.sweepGradient(
+                            0.0f to Color(0xFF2563EB).copy(alpha = 0.08f),
+                            0.55f to Color(0xFF0EA5E9).copy(alpha = 0.22f),
+                            1.0f to Color(0xFF38BDF8).copy(alpha = 0.34f * glowBreath),
+                            center = center
+                        )
+                        drawArc(
+                            brush = glowBrush,
+                            startAngle = 0f,
+                            sweepAngle = sweepAngle,
+                            useCenter = false,
+                            topLeft = arcTopLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokePx + 6.dp.toPx(), cap = StrokeCap.Round)
+                        )
+
+                        // 核心蓝青流光弧
+                        val coreBrush = Brush.sweepGradient(
+                            0.0f to Color(0xFF2563EB),
+                            0.45f to Color(0xFF0EA5E9),
+                            0.85f to Color(0xFF06B6D4),
+                            1.0f to Color(0xFF67E8F9),
+                            center = center
+                        )
+                        drawArc(
+                            brush = coreBrush,
+                            startAngle = 0f,
+                            sweepAngle = sweepAngle,
+                            useCenter = false,
+                            topLeft = arcTopLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                        )
+                    }
+
+                    // 5. 弧首高光星芒（Comet Glow）
+                    val tipRad = (-90f + sweepAngle) * (PI / 180.0)
+                    val tipOffset = Offset(
+                        cx + cos(tipRad).toFloat() * ringRadius,
+                        cy + sin(tipRad).toFloat() * ringRadius
+                    )
+                    val haloRadius = 13.dp.toPx() * glowBreath
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color(0xFFFFFFFF),
+                                Color(0xFF38BDF8).copy(alpha = 0.80f),
+                                Color(0xFF2563EB).copy(alpha = 0.16f),
+                                Color.Transparent
+                            ),
+                            center = tipOffset,
+                            radius = haloRadius
+                        ),
+                        radius = haloRadius,
+                        center = tipOffset
+                    )
+                    drawCircle(
+                        color = Color(0xFFFFFFFF),
+                        radius = 3.4.dp.toPx(),
+                        center = tipOffset
+                    )
+                }
+
+                Text(
+                    text = percentText,
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFF2563EB),
+                    letterSpacing = (-0.5).sp
+                )
+            }
+
+            // 底部设备名与阶段提示
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                if (targetName.isNotBlank()) {
+                    Text(
+                        text = targetName,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF0F172A),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = stageLabel.ifBlank { "正在建立蓝牙加密通道…" },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF64748B),
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }

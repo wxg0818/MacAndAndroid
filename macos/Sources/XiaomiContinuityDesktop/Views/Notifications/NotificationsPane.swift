@@ -103,6 +103,9 @@ struct NotificationsPane: View {
             }
         }
         .padding(DesignTokens.pagePadding)
+        .onAppear {
+            state.markAllNotificationsAsRead()
+        }
     }
 }
 
@@ -115,7 +118,12 @@ struct NotificationRowCard: View {
         } label: {
             GlassCard(padding: 14) {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
+                    HStack(spacing: 6) {
+                        if !item.isRead {
+                            Circle()
+                                .fill(DesignTokens.primary)
+                                .frame(width: 6, height: 6)
+                        }
                         Label(
                             item.displayTitle,
                             systemImage: item.isSms ? "message.fill" : (item.appName != nil ? "bell.badge" : "iphone")

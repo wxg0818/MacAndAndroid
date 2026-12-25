@@ -88,12 +88,31 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>用于在局域网内发现安卓手机并进行消息通知同步与文件直传。</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>用于在无局域网或隔离网络环境下通过蓝牙与安卓手机直连，同步通知、来电与剪贴板。</string>
 </dict>
 </plist>
 EOF
 
-echo "==> [4/5] Ad-hoc signing $DISPLAY_NAME.app..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+SIGN_IDENTITY="${MAC_CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q "MacToAndroid Local Dev"; then
+    SIGN_IDENTITY="MacToAndroid Local Dev"
+  else
+    APPLE_DEV_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F\" '/Apple Development:/ {print $2; exit}' || true)"
+    if [[ -n "$APPLE_DEV_ID" ]]; then
+      SIGN_IDENTITY="$APPLE_DEV_ID"
+    fi
+  fi
+fi
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  echo "==> [4/5] Signing $DISPLAY_NAME.app with identity: $SIGN_IDENTITY..."
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+else
+  echo "==> [4/5] Ad-hoc signing $DISPLAY_NAME.app (可在「钥匙串访问」新建「MacToAndroid Local Dev」代码签名证书避免重装掉蓝牙权限)..."
+  codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_BUNDLE"
+fi
 
 echo "==> [5/5] Creating DMG installer with custom volume icon..."
 DMG_STAGING="$DIST_DIR/dmg-staging"

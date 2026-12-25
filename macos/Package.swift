@@ -9,7 +9,10 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "XiaomiContinuityDesktop",
-            path: "Sources/XiaomiContinuityDesktop"
+            path: "Sources/XiaomiContinuityDesktop",
+            linkerSettings: [
+                .linkedFramework("IOBluetooth")
+            ]
         )
     ]
 )

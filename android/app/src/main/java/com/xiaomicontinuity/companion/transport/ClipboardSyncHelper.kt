@@ -70,8 +70,8 @@ object ClipboardSyncHelper {
             }
 
             val store = ConnectionStore(appCtx)
-            val target = store.lastConnected() ?: error("尚未连接 Mac")
-            val token = target.authToken?.takeIf { it.isNotBlank() } ?: error("缺少配对凭证，请重新连接 Mac")
+            val token = store.activeAuthToken() ?: error("尚未连接 Mac 或缺少配对凭证")
+            val targetLabel = store.lastConnected()?.label ?: store.lastBluetoothMac()?.label ?: "Mac"
 
             val payload = Protocol.ClipboardSyncMessage(
                 deviceId = store.deviceId(),
@@ -83,16 +83,13 @@ object ClipboardSyncHelper {
                 sentAtMillis = System.currentTimeMillis()
             )
 
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(target.ipAddress, Protocol.MESSAGE_PORT), TIMEOUT_MS)
-                socket.soTimeout = TIMEOUT_MS
-                val out = socket.getOutputStream()
-                out.write((payload.toJson() + "\n").toByteArray(Charsets.UTF_8))
-                out.flush()
+            val res = TransportRouter.sendOneWayJson(appCtx, payload.toJson(), TIMEOUT_MS)
+            if (res.isFailure) {
+                throw res.exceptionOrNull() ?: IllegalStateException("剪贴板同步失败")
             }
 
             lastSyncedHash = hash
-            AppLogger.log(appCtx, "Clipboard", "已同步剪贴板到 ${target.label}（${text.length} 字）")
+            AppLogger.log(appCtx, "Clipboard", "已通过 ${res.getOrNull()?.label} 同步剪贴板到 $targetLabel（${text.length} 字）")
         }
     }
 

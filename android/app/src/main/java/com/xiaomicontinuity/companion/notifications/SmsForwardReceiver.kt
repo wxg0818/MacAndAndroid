@@ -80,16 +80,10 @@ class SmsForwardReceiver : BroadcastReceiver() {
             return
         }
 
-        val target = store.lastConnected()
-        if (target == null) {
-            Log.w(TAG, "未找到已配对的 Mac，无法上报诊断消息")
-            AppLogger.log(appCtx, "SmsRecv", "跳过转发：未找到已配对的 Mac")
-            return
-        }
-        val token = target.authToken
+        val token = store.activeAuthToken()
         if (token == null) {
-            Log.w(TAG, "与 ${target.label} 的配对 token 缺失，请在手机端重新配对")
-            AppLogger.log(appCtx, "SmsRecv", "跳过转发：缺少 authToken target=${target.ipAddress}")
+            Log.w(TAG, "未找到已配对的 Mac 或 token 缺失，请在手机端重新配对")
+            AppLogger.log(appCtx, "SmsRecv", "跳过转发：未找到已配对的 Mac 或缺少 authToken")
             return
         }
 
@@ -115,8 +109,6 @@ class SmsForwardReceiver : BroadcastReceiver() {
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                val messenger = WifiMessenger()
-                val address = InetAddress.getByName(target.ipAddress)
                 for ((sender, contentBuilder) in grouped) {
                     val fullBody = contentBuilder.toString().trim()
                     if (fullBody.isBlank()) continue
@@ -124,25 +116,29 @@ class SmsForwardReceiver : BroadcastReceiver() {
                     AppLogger.log(
                         appCtx,
                         "SmsRecv",
-                        "准备转发短信 sender=$sender len=${fullBody.length} -> ${target.ipAddress}:${Protocol.MESSAGE_PORT}"
+                        "准备转发短信 sender=$sender len=${fullBody.length}"
                     )
-                    val result = messenger.send(
-                        targetAddress = address,
-                        fromDevice = fromDevice,
-                        text = fullBody,
+                    val msgJson = Protocol.ChatMessage(
+                        type = Protocol.TYPE_NOTIFICATION,
                         deviceId = deviceId,
                         authToken = token,
-                        type = Protocol.TYPE_NOTIFICATION,
+                        fromDevice = fromDevice,
                         appName = "短信",
-                        title = sender
+                        title = sender,
+                        text = fullBody,
+                        sentAtMillis = System.currentTimeMillis()
+                    ).toJson()
+                    val result = com.xiaomicontinuity.companion.transport.TransportRouter.sendOneWayJson(
+                        appCtx,
+                        msgJson
                     )
                     val error = result.exceptionOrNull()
                     if (error != null) {
                         Log.e(TAG, "短信发送失败（来自 $sender）：${error.message}", error)
-                        AppLogger.log(appCtx, "SmsRecv", "短信发送失败 sender=$sender -> ${target.ipAddress}", error)
+                        AppLogger.log(appCtx, "SmsRecv", "短信发送失败 sender=$sender", error)
                         reportDiagnostic(appCtx, store, "短信发送失败（来自 $sender）：${error.message ?: "未知错误"}")
                     } else {
-                        AppLogger.log(appCtx, "SmsRecv", "短信发送成功 sender=$sender -> ${target.ipAddress}")
+                        AppLogger.log(appCtx, "SmsRecv", "短信发送成功 sender=$sender (${result.getOrNull()?.label})")
                     }
                 }
             } finally {

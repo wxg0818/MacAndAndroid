@@ -12,8 +12,10 @@ import com.xiaomicontinuity.companion.protocol.Protocol
 import com.xiaomicontinuity.companion.util.AppLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -31,21 +33,33 @@ object CommandReceiver {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val started = AtomicBoolean(false)
+    @Volatile
+    private var acceptJob: Job? = null
+    @Volatile
+    private var activeServer: ServerSocket? = null
 
     fun start(context: Context) {
         val appCtx = context.applicationContext
+        if (ConnectionStore(appCtx).transportMode() != TransportMode.WIFI_ONLY) {
+            stop()
+            return
+        }
         if (!started.compareAndSet(false, true)) return
 
-        scope.launch {
+        acceptJob = scope.launch {
             var retryDelayMs = 2_000L
-            while (true) {
+            while (isActive && started.get()) {
+                if (ConnectionStore(appCtx).transportMode() != TransportMode.WIFI_ONLY) {
+                    break
+                }
                 try {
                     ServerSocket().use { server ->
+                        activeServer = server
                         server.reuseAddress = true
                         server.bind(InetSocketAddress(Protocol.COMMAND_PORT))
                         retryDelayMs = 2_000L
                         AppLogger.log(appCtx, "CmdRecv", "反向指令服务已在 TCP ${Protocol.COMMAND_PORT} 监听")
-                        while (true) {
+                        while (isActive && started.get()) {
                             val client = server.accept()
                             scope.launch {
                                 handleClient(appCtx, client)
@@ -53,12 +67,24 @@ object CommandReceiver {
                         }
                     }
                 } catch (err: Exception) {
+                    if (!started.get() || !isActive) break
                     AppLogger.log(appCtx, "CmdRecv", "反向指令服务异常，将在 ${retryDelayMs / 1000}s 后自动重试", err)
                     delay(retryDelayMs)
                     retryDelayMs = (retryDelayMs * 2).coerceAtMost(10_000L)
+                } finally {
+                    activeServer = null
                 }
             }
+            started.set(false)
         }
+    }
+
+    fun stop() {
+        started.set(false)
+        runCatching { activeServer?.close() }
+        activeServer = null
+        acceptJob?.cancel()
+        acceptJob = null
     }
 
     private fun handleClient(context: Context, socket: Socket) {
@@ -68,72 +94,9 @@ object CommandReceiver {
                 val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
                 val line = reader.readLine()?.trim()
                 if (line.isNullOrEmpty()) return
-
-                val store = ConnectionStore(context)
-                val expectedToken = store.lastConnected()?.authToken
-                val incomingToken = runCatching { JSONObject(line).optString("authToken", "") }.getOrDefault("")
-                if (expectedToken.isNullOrBlank() || incomingToken != expectedToken) {
-                    writeAck(s, Protocol.CommandAck(status = "unauthorized", message = "鉴权失败，请重新配对"))
-                    return
-                }
-
-                when (Protocol.peekType(line)) {
-                    Protocol.TYPE_CLIPBOARD_SYNC -> {
-                        val msg = Protocol.ClipboardSyncMessage.fromJson(line)
-                        ClipboardSyncHelper.applyIncomingFromMac(context, msg)
-                        writeAck(s, Protocol.CommandAck(status = "ok"))
-                    }
-                    Protocol.TYPE_CALL_ACTION -> {
-                        val req = Protocol.CallActionRequest.fromJson(line)
-                        val ack = executeCallAction(context, req.action)
-                        writeAck(s, ack)
-                    }
-                    else -> {
-                        writeAck(s, Protocol.CommandAck(status = "error", message = "不支持的指令类型"))
-                    }
-                }
+                val ack = CommandExecutor.handleIncomingJson(context, line)
+                writeAck(s, ack)
             }
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    @Suppress("DEPRECATION")
-    private fun executeCallAction(context: Context, action: String): Protocol.CommandAck {
-        val granted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ANSWER_PHONE_CALLS
-        ) == PackageManager.PERMISSION_GRANTED
-
-        if (granted) {
-            val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
-            if (telecom != null) {
-                val telecomSucceeded = runCatching {
-                    when (action) {
-                        "reject" -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && telecom.endCall()
-                        "accept" -> {
-                            telecom.acceptRingingCall()
-                            true
-                        }
-                        else -> false
-                    }
-                }.getOrDefault(false)
-                if (telecomSucceeded) {
-                    AppLogger.log(context, "CallCtrl", "已通过 TelecomManager 执行来电指令 action=$action")
-                    return Protocol.CommandAck("ok")
-                }
-            }
-        }
-
-        // 双保险兜底：直接触发系统来电通知自带的挂断/接听按钮（无需 ANSWER_PHONE_CALLS 权限）
-        if (NotificationForwardService.triggerCachedCallAction(action)) {
-            AppLogger.log(context, "CallCtrl", "已通过来电通知动作兜底执行 action=$action")
-            return Protocol.CommandAck("ok")
-        }
-
-        return if (!granted) {
-            Protocol.CommandAck(status = "error", message = "手机尚未授予「来电提醒与挂断」权限，请在手机设置页开启")
-        } else {
-            Protocol.CommandAck(status = "error", message = "当前无响铃来电或系统拒绝执行该操作")
         }
     }
 

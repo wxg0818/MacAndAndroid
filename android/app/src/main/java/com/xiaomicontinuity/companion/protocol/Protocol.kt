@@ -18,22 +18,31 @@ object Protocol {
     /** Android 端反向指令监听的 TCP 端口（Mac -> Android：剪贴板、来电控制）。 */
     const val COMMAND_PORT = 38902
 
+    /** 经典蓝牙 RFCOMM（SPP）自定义服务 UUID（与 macOS Protocol.swift 一致）。 */
+    const val BLUETOOTH_SERVICE_UUID = "7E4A2C10-8B9F-4C3A-9D1E-6F2A5B8C0001"
+
+    /** macOS 端发布的固定 RFCOMM 高通道号，供 SDP 缓存异常时作为最后兜底直连通道。 */
+    const val BLUETOOTH_RFCOMM_CHANNEL = 20
+
     /** Android 广播的发现请求内容。 */
     const val DISCOVERY_PING = "XIAOMI_CONTINUITY_DISCOVER"
 
     /** Mac 对发现请求的回应前缀，后面跟 Mac 自己的设备名。 */
     const val DISCOVERY_PONG_PREFIX = "XIAOMI_CONTINUITY_HERE:"
 
-    /** 协议版本号（v3：在 v2 配对鉴权与富通知基础上，新增心跳、设备状态、剪贴板与来电管理）。 */
+    /** 协议版本号（v3：在 v2 配对鉴权与富通知基础上，新增心跳、设备状态、剪贴板、来电管理与蓝牙通道）。 */
     const val PROTOCOL_VERSION = 3
 
     const val TYPE_HANDSHAKE = "handshake"
+    const val TYPE_HANDSHAKE_RESPONSE = "handshake_response"
     const val TYPE_CHAT = "chat"
     const val TYPE_NOTIFICATION = "notification"
     const val TYPE_HEARTBEAT = "heartbeat"
+    const val TYPE_HEARTBEAT_RESPONSE = "heartbeat_response"
     const val TYPE_CLIPBOARD_SYNC = "clipboard_sync"
     const val TYPE_CALL_EVENT = "call_event"
     const val TYPE_CALL_ACTION = "call_action"
+    const val TYPE_COMMAND_ACK = "command_ack"
 
     data class ChatMessage(
         val type: String = TYPE_CHAT,
@@ -59,6 +68,7 @@ object Protocol {
 
     /** 手机 -> Mac 的握手请求（首次携带 6 位核对码等待确认；已信任携带 authToken 免密秒连）。 */
     data class HandshakeRequest(
+        val reqId: String? = null,
         val deviceId: String,
         val phoneName: String,
         val phoneIp: String,
@@ -69,6 +79,7 @@ object Protocol {
     ) {
         fun toJson(): String = JSONObject().apply {
             put("type", TYPE_HANDSHAKE)
+            if (!reqId.isNullOrBlank()) put("reqId", reqId)
             put("deviceId", deviceId)
             put("phoneName", phoneName)
             put("phoneIp", phoneIp)
@@ -167,6 +178,7 @@ object Protocol {
 
     /** 手机 -> Mac 的心跳与设备状态快照。 */
     data class HeartbeatRequest(
+        val reqId: String? = null,
         val deviceId: String,
         val authToken: String,
         val fromDevice: String,
@@ -182,6 +194,7 @@ object Protocol {
     ) {
         fun toJson(): String = JSONObject().apply {
             put("type", TYPE_HEARTBEAT)
+            if (!reqId.isNullOrBlank()) put("reqId", reqId)
             put("deviceId", deviceId)
             put("authToken", authToken)
             put("fromDevice", fromDevice)
@@ -301,10 +314,13 @@ object Protocol {
 
     /** 反向指令通用回包。 */
     data class CommandAck(
+        val reqId: String? = null,
         val status: String,
         val message: String? = null
     ) {
         fun toJson(): String = JSONObject().apply {
+            put("type", TYPE_COMMAND_ACK)
+            if (!reqId.isNullOrBlank()) put("reqId", reqId)
             put("status", status)
             if (!message.isNullOrBlank()) put("message", message)
         }.toString()

@@ -6,14 +6,19 @@ final class ContinuityAppDelegate: NSObject, NSApplicationDelegate {
         // 关闭主窗口时保留菜单栏与底层网络监听服务常驻
         false
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // 进程退出前同步注销蓝牙 SDP 记录与 RFCOMM 通道，并关闭局域网监听
+        DiscoveryResponder.shared.stop()
+        MessageListener.shared.stop()
+        FileTransferService.shared.stop()
+        BluetoothRfcommServer.shared.stopSync()
+    }
 }
 
 @main
 struct XiaomiContinuityDesktopApp: App {
     @NSApplicationDelegateAdaptor(ContinuityAppDelegate.self) private var appDelegate
-
-    private let discoveryResponder = DiscoveryResponder()
-    private let messageListener = MessageListener()
 
     init() {
         // 通过 `swift run` 直接运行裸可执行文件时，默认没有前景色窗口激活策略，
@@ -22,11 +27,9 @@ struct XiaomiContinuityDesktopApp: App {
         DispatchQueue.main.async {
             NSApplication.shared.activate(ignoringOtherApps: true)
         }
-        discoveryResponder.start()
-        messageListener.start()
-        FileTransferService.shared.start()
         ClipboardSyncService.shared.start()
-        AppLog.shared.append("MacToAndroid macOS 端已启动")
+        AppState.shared.applyTransportMode(AppState.shared.preferredTransportMode)
+        AppLog.shared.append("MacToAndroid macOS 端已启动（模式：\(AppState.shared.preferredTransportMode.displayName)）")
     }
 
     var body: some Scene {
