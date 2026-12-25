@@ -25,8 +25,8 @@ struct QuickActionGrid: View {
                 icon: "message.fill",
                 iconColor: Color(red: 0.14, green: 0.56, blue: 0.98),
                 title: "短信",
-                subtitle: state.smsNotifications.isEmpty ? "查看（发送规划中）" : "\(state.smsNotifications.count) 条新短信",
-                badgeText: state.smsNotifications.isEmpty ? nil : "\(state.smsNotifications.count)",
+                subtitle: state.unreadSmsCount > 0 ? "\(state.unreadSmsCount) 条未读短信" : (state.smsNotifications.isEmpty ? "查看（发送规划中）" : "共 \(state.smsNotifications.count) 条"),
+                badgeText: state.unreadSmsCount > 0 ? (state.unreadSmsCount > 99 ? "99+" : "\(state.unreadSmsCount)") : nil,
                 isPlanned: false
             ) {
                 state.selectedTab = .messages
@@ -36,8 +36,8 @@ struct QuickActionGrid: View {
                 icon: "bell.fill",
                 iconColor: DesignTokens.warning,
                 title: "通知",
-                subtitle: "查看通知",
-                badgeText: state.notifications.isEmpty ? nil : "\(state.notifications.count)",
+                subtitle: state.unreadNotificationCount > 0 ? "\(state.unreadNotificationCount) 条未读" : "查看通知",
+                badgeText: state.unreadNotificationCount > 0 ? (state.unreadNotificationCount > 99 ? "99+" : "\(state.unreadNotificationCount)") : nil,
                 isPlanned: false
             ) {
                 state.selectedTab = .notifications

@@ -76,6 +76,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>用于在局域网内发现安卓手机并进行消息通知同步与文件直传。</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>用于在无局域网或隔离网络环境下通过蓝牙与安卓手机直连，同步通知、来电与剪贴板。</string>
 </dict>
 </plist>
 EOF

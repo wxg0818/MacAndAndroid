@@ -26,4 +26,8 @@ final class AppLog: ObservableObject {
             self.lines.removeAll()
         }
     }
+
+    var fullText: String {
+        lines.joined(separator: "\n")
+    }
 }

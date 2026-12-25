@@ -72,6 +72,68 @@ struct SettingsPane: View {
                     }
                 }
 
+                // 连接方式偏好（Wi-Fi / 蓝牙直连）
+                GlassCard(padding: 18) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("连接方式偏好")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(DesignTokens.textPrimary)
+                                Text(state.preferredTransportMode.detailText)
+                                    .font(.caption)
+                                    .foregroundStyle(DesignTokens.textSecondary)
+                            }
+                            Spacer()
+                            Picker("", selection: $state.preferredTransportMode) {
+                                ForEach(TransportPreferenceMode.allCases) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 260)
+                        }
+
+                        HStack(spacing: 8) {
+                            let btFailedInBtMode = (state.preferredTransportMode == .bluetoothOnly && !state.bluetoothServerReady)
+                            Circle()
+                                .fill(
+                                    state.bluetoothServerReady
+                                        ? DesignTokens.success
+                                        : (btFailedInBtMode ? DesignTokens.danger : DesignTokens.warning)
+                                )
+                                .frame(width: 7, height: 7)
+                            Text(
+                                state.bluetoothConnected
+                                    ? "经典蓝牙 RFCOMM 已连接（\(state.lastPeerBluetoothAddress ?? "已配对手机")）"
+                                    : (state.bluetoothServerReady
+                                        ? "经典蓝牙 RFCOMM 服务监听中，等待手机无网直连"
+                                        : (btFailedInBtMode
+                                            ? (state.bluetoothServerError ?? "蓝牙服务未就绪，请检查系统蓝牙权限")
+                                            : "经典蓝牙 RFCOMM 服务未启用（当前为局域网模式）"))
+                            )
+                            .font(.caption)
+                            .foregroundStyle(btFailedInBtMode ? DesignTokens.danger : DesignTokens.textSecondary)
+                            Spacer()
+                            if btFailedInBtMode {
+                                Button("蓝牙隐私设置") {
+                                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.borderedProminent)
+
+                                Button("重试启动") {
+                                    BluetoothRfcommServer.shared.restart()
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                }
+
                 // 接收目录与本机信息
                 GlassCard(padding: 18) {
                     VStack(alignment: .leading, spacing: 12) {

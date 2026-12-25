@@ -68,8 +68,7 @@ class CallStateReceiver : BroadcastReceiver() {
         lastFingerprint.set(fp)
         lastSentAt.set(now)
 
-        val target = store.lastConnected() ?: return
-        val token = target.authToken?.takeIf { it.isNotBlank() } ?: return
+        val token = store.activeAuthToken() ?: return
 
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
@@ -88,14 +87,16 @@ class CallStateReceiver : BroadcastReceiver() {
                     contactName = contactName,
                     timestampMillis = now
                 )
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress(target.ipAddress, Protocol.MESSAGE_PORT), 3_000)
-                    socket.soTimeout = 3_000
-                    val out = socket.getOutputStream()
-                    out.write((event.toJson() + "\n").toByteArray(Charsets.UTF_8))
-                    out.flush()
+                val res = com.xiaomicontinuity.companion.transport.TransportRouter.sendOneWayJson(
+                    appCtx,
+                    event.toJson(),
+                    3_000
+                )
+                if (res.isSuccess) {
+                    AppLogger.log(appCtx, "CallRecv", "已通过 ${res.getOrNull()?.label} 转发来电事件 state=$normalizedState")
+                } else {
+                    AppLogger.log(appCtx, "CallRecv", "转发来电事件失败", res.exceptionOrNull())
                 }
-                AppLogger.log(appCtx, "CallRecv", "已转发来电事件 state=$normalizedState -> ${target.ipAddress}")
             } catch (err: Exception) {
                 AppLogger.log(appCtx, "CallRecv", "转发来电事件失败", err)
             } finally {

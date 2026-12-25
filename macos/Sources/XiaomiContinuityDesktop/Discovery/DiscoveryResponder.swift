@@ -7,6 +7,8 @@ import Network
 /// Swift+SwiftUI 路线的理由之一（见 docs/ARCHITECTURE.md 决策 1 的更新讨论）：
 /// 没有额外运行时，内存和启动开销都只是系统网络栈本身的开销。
 final class DiscoveryResponder {
+    static let shared = DiscoveryResponder()
+
     private var listener: NWListener?
     private let deviceLabel: String
 
@@ -15,6 +17,7 @@ final class DiscoveryResponder {
     }
 
     func start() {
+        guard listener == nil else { return }
         do {
             let parameters = NWParameters.udp
             parameters.allowLocalEndpointReuse = true
@@ -43,8 +46,14 @@ final class DiscoveryResponder {
     }
 
     func stop() {
+        guard listener != nil else {
+            AppState.shared.setDiscoveryReady(false)
+            return
+        }
         listener?.cancel()
         listener = nil
+        AppState.shared.setDiscoveryReady(false)
+        AppLog.shared.append("发现服务已停止")
     }
 
     private func handle(connection: NWConnection) {

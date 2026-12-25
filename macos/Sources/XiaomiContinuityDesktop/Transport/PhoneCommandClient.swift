@@ -10,10 +10,11 @@ final class PhoneCommandClient {
 
     private init() {}
 
-    func makeClipboardPayload(text: String, contentHash: String) -> ClipboardSyncMessage? {
+    func makeClipboardPayload(text: String, contentHash: String, reqId: String? = nil) -> ClipboardSyncMessage? {
         guard let target = resolveTarget() else { return nil }
         return ClipboardSyncMessage(
             type: Protocol.typeClipboardSync,
+            reqId: reqId,
             deviceId: target.deviceId,
             authToken: target.token,
             fromDevice: AppState.shared.hostName,
@@ -25,27 +26,45 @@ final class PhoneCommandClient {
     }
 
     func sendClipboard(text: String, contentHash: String, completion: ((Result<CommandAck, Error>) -> Void)? = nil) {
+        let reqId = UUID().uuidString
         guard let target = resolveTarget(),
-              let payload = makeClipboardPayload(text: text, contentHash: contentHash) else {
+              let payload = makeClipboardPayload(text: text, contentHash: contentHash, reqId: reqId) else {
             completion?(.failure(CommandError.notConnected))
+            return
+        }
+        if shouldUseBluetooth(target: target) {
+            BluetoothRfcommServer.shared.sendCommand(payload, reqId: reqId, completion: completion)
             return
         }
         sendJSON(payload, toHost: target.host, completion: completion)
     }
 
     func sendCallAction(_ action: String, completion: ((Result<CommandAck, Error>) -> Void)? = nil) {
+        let reqId = UUID().uuidString
         guard let target = resolveTarget() else {
             completion?(.failure(CommandError.notConnected))
             return
         }
         let payload = CallActionRequest(
             type: Protocol.typeCallAction,
+            reqId: reqId,
             deviceId: target.deviceId,
             authToken: target.token,
             action: action,
             sentAtMillis: Int64(Date().timeIntervalSince1970 * 1000)
         )
+        if shouldUseBluetooth(target: target) {
+            BluetoothRfcommServer.shared.sendCommand(payload, reqId: reqId, completion: completion)
+            return
+        }
         sendJSON(payload, toHost: target.host, completion: completion)
+    }
+
+    private func shouldUseBluetooth(target: ResolvedTarget) -> Bool {
+        if AppState.shared.preferredTransportMode == .bluetoothOnly {
+            return BluetoothRfcommServer.shared.isConnected
+        }
+        return false
     }
 
     enum CommandError: LocalizedError {
@@ -74,8 +93,14 @@ final class PhoneCommandClient {
 
     private func resolveTarget() -> ResolvedTarget? {
         let host = AppState.shared.lastPeerHost?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !host.isEmpty else { return nil }
-        let trusted = TrustStore.shared.devices.first(where: { $0.lastIp == host }) ?? TrustStore.shared.devices.first
+        let btConnected = BluetoothRfcommServer.shared.isConnected
+        if host.isEmpty && !btConnected {
+            return nil
+        }
+        let btAddr = BluetoothRfcommServer.shared.connectedAddress
+        let trusted = TrustStore.shared.devices.first(where: {
+            (!host.isEmpty && $0.lastIp == host) || (btAddr != nil && $0.bluetoothAddress == btAddr)
+        }) ?? TrustStore.shared.devices.first
         return ResolvedTarget(host: host, deviceId: trusted?.id, token: trusted?.token)
     }
 

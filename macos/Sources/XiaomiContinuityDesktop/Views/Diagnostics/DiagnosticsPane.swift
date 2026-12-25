@@ -1,8 +1,12 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct DiagnosticsPane: View {
     @ObservedObject var state: AppState
     @ObservedObject var log: AppLog
+    @State private var copiedFeedback: Bool = false
+    @State private var exportHint: String? = nil
 
     var body: some View {
         ScrollView {
@@ -46,6 +50,13 @@ struct DiagnosticsPane: View {
                         portText: "TCP \(Protocol.filePort)"
                     )
                     DiagnosticServiceRow(
+                        name: "蓝牙直连",
+                        isActive: state.bluetoothServerReady,
+                        activeText: state.bluetoothConnected ? "已连接" : "监听中",
+                        inactiveText: "未启用",
+                        portText: "RFCOMM SPP"
+                    )
+                    DiagnosticServiceRow(
                         name: "菜单栏服务",
                         isActive: state.menuBarReady,
                         activeText: "运行中",
@@ -67,8 +78,10 @@ struct DiagnosticsPane: View {
                         spacing: 10
                     ) {
                         DiagnosticMetricBox(
-                            label: "当前连接 IP",
-                            value: state.lastPeerHost ?? "--"
+                            label: state.connectionTransport == .bluetooth ? "当前蓝牙地址" : "当前连接 IP",
+                            value: state.connectionTransport == .bluetooth
+                                ? (state.lastPeerBluetoothAddress ?? "蓝牙直连")
+                                : (state.lastPeerHost ?? "--")
                         )
                         DiagnosticMetricBox(
                             label: "当前连接类型",
@@ -80,8 +93,14 @@ struct DiagnosticsPane: View {
                         )
                         DiagnosticMetricBox(
                             label: "最近心跳 / 活跃",
-                            value: (state.lastHeartbeatAt ?? state.lastSeenAt)
-                                .map { $0.formatted(date: .omitted, time: .standard) } ?? "--"
+                            value: {
+                                guard let ts = state.lastHeartbeatAt ?? state.lastSeenAt else { return "--" }
+                                let timeStr = ts.formatted(date: .omitted, time: .standard)
+                                if state.lastHeartbeatAt != nil, state.lastHeartbeatTransport != .none {
+                                    return "\(timeStr) · \(state.lastHeartbeatTransport.rawValue)"
+                                }
+                                return timeStr
+                            }()
                         )
                         DiagnosticMetricBox(
                             label: "丢包率",
@@ -102,13 +121,39 @@ struct DiagnosticsPane: View {
             // 3. 实时运行日志
             GlassCard(padding: 16) {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("运行日志（\(log.lines.count)）")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(DesignTokens.textPrimary)
+                        if let exportHint {
+                            Text(exportHint)
+                                .font(.caption)
+                                .foregroundStyle(DesignTokens.primary)
+                                .lineLimit(1)
+                        }
                         Spacer()
+                        Button(copiedFeedback ? "已复制" : "复制日志") {
+                            let text = log.fullText
+                            guard !text.isEmpty else { return }
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                            copiedFeedback = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                copiedFeedback = false
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(log.lines.isEmpty)
+
+                        Button("导出日志") {
+                            exportLogs()
+                        }
+                        .controlSize(.small)
+                        .disabled(log.lines.isEmpty)
+
                         Button("清空日志") {
                             log.clear()
+                            exportHint = nil
                         }
                         .controlSize(.small)
                         .disabled(log.lines.isEmpty)
@@ -144,6 +189,34 @@ struct DiagnosticsPane: View {
             }
             }
             .padding(.bottom, 8)
+        }
+    }
+
+    private func exportLogs() {
+        let text = log.fullText
+        guard !text.isEmpty else { return }
+
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        let defaultName = "mac-to-android-\(df.string(from: Date())).log.txt"
+
+        let panel = NSSavePanel()
+        panel.title = "导出 MacToAndroid 运行日志"
+        panel.nameFieldStringValue = defaultName
+        panel.allowedContentTypes = [.plainText]
+        panel.canCreateDirectories = true
+        if let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+            panel.directoryURL = downloads
+        }
+
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try text.write(to: url, atomically: true, encoding: .utf8)
+                exportHint = "已导出：\(url.lastPathComponent)"
+                AppLog.shared.append("已导出运行日志到：\(url.path)")
+            } catch {
+                exportHint = "导出失败：\(error.localizedDescription)"
+            }
         }
     }
 }

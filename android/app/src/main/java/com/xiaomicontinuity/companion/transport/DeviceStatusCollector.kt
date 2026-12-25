@@ -89,8 +89,9 @@ object DeviceStatusCollector {
             when {
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "tailscale"
+                BluetoothRfcommClient.isConnected.value -> "bluetooth"
                 else -> "none"
             }
-        }.getOrDefault("none")
+        }.getOrDefault(if (BluetoothRfcommClient.isConnected.value) "bluetooth" else "none")
     }
 }

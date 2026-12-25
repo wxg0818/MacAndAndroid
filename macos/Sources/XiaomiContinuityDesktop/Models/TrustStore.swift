@@ -5,6 +5,7 @@ struct TrustedDevice: Codable, Identifiable, Equatable {
     var name: String
     var token: String
     var lastIp: String
+    var bluetoothAddress: String?
     var trustedAt: Date
 }
 
@@ -72,15 +73,17 @@ final class TrustStore {
     }
 
     @discardableResult
-    func trustDevice(deviceId: String, name: String, ip: String) -> TrustedDevice {
+    func trustDevice(deviceId: String, name: String, ip: String, bluetoothAddress: String? = nil) -> TrustedDevice {
         lock.lock()
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
             + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let existing = cachedDevices.first(where: { $0.id == deviceId })
         let device = TrustedDevice(
             id: deviceId,
             name: name,
             token: token,
-            lastIp: ip,
+            lastIp: ip.isEmpty ? (existing?.lastIp ?? "") : ip,
+            bluetoothAddress: bluetoothAddress ?? existing?.bluetoothAddress,
             trustedAt: Date()
         )
         if let idx = cachedDevices.firstIndex(where: { $0.id == deviceId }) {
@@ -93,11 +96,16 @@ final class TrustStore {
         return device
     }
 
-    func updateLastSeen(deviceId: String, name: String, ip: String) {
+    func updateLastSeen(deviceId: String, name: String, ip: String? = nil, bluetoothAddress: String? = nil) {
         lock.lock()
         if let idx = cachedDevices.firstIndex(where: { $0.id == deviceId }) {
             cachedDevices[idx].name = name
-            cachedDevices[idx].lastIp = ip
+            if let ip, !ip.isEmpty {
+                cachedDevices[idx].lastIp = ip
+            }
+            if let bluetoothAddress, !bluetoothAddress.isEmpty {
+                cachedDevices[idx].bluetoothAddress = bluetoothAddress
+            }
             saveLocked()
         }
         lock.unlock()

@@ -119,13 +119,18 @@ import com.xiaomicontinuity.companion.ui.motion.StepStatusBadge
 import com.xiaomicontinuity.companion.ui.theme.ContinuityCard
 import com.xiaomicontinuity.companion.ui.theme.ContinuityColors
 import com.xiaomicontinuity.companion.ui.theme.ContinuityTheme
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.runtime.LaunchedEffect
 import com.xiaomicontinuity.companion.util.AppLogger
+import com.xiaomicontinuity.companion.util.KeepAliveHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.InetAddress
 
 class MainActivity : ComponentActivity() {
+    private var clipboardListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -149,16 +154,55 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         CommandReceiver.start(applicationContext)
         HeartbeatManager.triggerNow()
+        registerForegroundClipboardListener()
+    }
+
+    override fun onPause() {
+        unregisterForegroundClipboardListener()
+        super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            val text = ClipboardSyncHelper.readCurrentClipboardText(this)
-            if (!text.isNullOrBlank()) {
-                lifecycleScope.launch {
-                    ClipboardSyncHelper.pushTextToMac(applicationContext, text, force = false)
-                }
+            syncCurrentClipboardAuto()
+        }
+    }
+
+    private fun registerForegroundClipboardListener() {
+        if (clipboardListener != null) return
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val listener = ClipboardManager.OnPrimaryClipChangedListener {
+            syncCurrentClipboardAuto()
+        }
+        runCatching {
+            cm.addPrimaryClipChangedListener(listener)
+            clipboardListener = listener
+        }
+    }
+
+    private fun unregisterForegroundClipboardListener() {
+        val listener = clipboardListener ?: return
+        clipboardListener = null
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        runCatching { cm.removePrimaryClipChangedListener(listener) }
+    }
+
+    /**
+     * 前台/切回 App 时自动同步剪贴板到 Mac（蓝牙与局域网共用）：
+     * 适配 HyperOS / Android 14-15 焦点传递延迟，若首次读空则在 220ms 后补读一次。
+     */
+    private fun syncCurrentClipboardAuto() {
+        lifecycleScope.launch {
+            val immediate = ClipboardSyncHelper.readCurrentClipboardText(this@MainActivity)
+            if (!immediate.isNullOrBlank()) {
+                ClipboardSyncHelper.pushTextToMac(applicationContext, immediate, force = false)
+                return@launch
+            }
+            delay(220L)
+            val delayed = ClipboardSyncHelper.readCurrentClipboardText(this@MainActivity)
+            if (!delayed.isNullOrBlank()) {
+                ClipboardSyncHelper.pushTextToMac(applicationContext, delayed, force = false)
             }
         }
     }
@@ -369,13 +413,35 @@ fun CompanionApp() {
         onDispose { job.cancel() }
     }
 
-    // 使用系统 SAF 文件选择器读取任意文件（无需额外存储权限）
+    var transportMode by remember { mutableStateOf(connectionStore.transportMode()) }
+    val btConnected by com.xiaomicontinuity.companion.transport.BluetoothRfcommClient.isConnected.collectAsState()
+    val btMacName by com.xiaomicontinuity.companion.transport.BluetoothRfcommClient.connectedMacName.collectAsState()
+    val btMacAddress by com.xiaomicontinuity.companion.transport.BluetoothRfcommClient.connectedMacAddress.collectAsState()
+
+    // 使用系统 SAF 文件选择器读取任意文件（无需额外存储权限）：按当前模式走局域网 TCP 或蓝牙 RFCOMM
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        val address = connectedAddress ?: return@rememberLauncherForActivityResult
-        if (uri != null) {
-            val deviceName = DeviceStatusCollector.friendlyDeviceName(context)
+        if (uri == null) return@rememberLauncherForActivityResult
+        val deviceName = DeviceStatusCollector.friendlyDeviceName(context)
+        if (transportMode == com.xiaomicontinuity.companion.transport.TransportMode.BLUETOOTH_ONLY) {
+            if (!btConnected) return@rememberLauncherForActivityResult
+            val btAddr = btMacAddress ?: connectionStore.lastBluetoothMac()?.address.orEmpty()
+            val btLabel = btMacName ?: connectionStore.lastBluetoothMac()?.label ?: "Mac"
+            val btToken = connectionStore.tokenForBluetooth(btAddr) ?: connectionStore.activeAuthToken()
+            scope.launch {
+                fileTransferManager.sendFileViaBluetooth(
+                    context = context,
+                    uri = uri,
+                    targetLabel = btLabel,
+                    fromDevice = deviceName,
+                    deviceId = connectionStore.deviceId(),
+                    authToken = btToken,
+                    onRecordUpdate = { record -> upsertRecord(record) }
+                )
+            }
+        } else {
+            val address = connectedAddress ?: return@rememberLauncherForActivityResult
             scope.launch {
                 fileTransferManager.sendFile(
                     context = context,
@@ -410,6 +476,34 @@ fun CompanionApp() {
             results[Manifest.permission.ANSWER_PHONE_CALLS] == true
     }
 
+    val effectiveConnected = when (transportMode) {
+        com.xiaomicontinuity.companion.transport.TransportMode.BLUETOOTH_ONLY -> btConnected
+        com.xiaomicontinuity.companion.transport.TransportMode.WIFI_ONLY -> connectedAddress != null
+    }
+
+    // 蓝牙建连或断线重连成功后，若应用在前台则自动补推当前剪贴板到 Mac（SHA-256 去重）
+    LaunchedEffect(btConnected) {
+        if (btConnected) {
+            delay(180L)
+            val clipText = ClipboardSyncHelper.readCurrentClipboardText(context)
+            if (!clipText.isNullOrBlank()) {
+                ClipboardSyncHelper.pushTextToMac(context, clipText, force = false)
+            }
+        }
+    }
+    val topSubtitle = when (transportMode) {
+        com.xiaomicontinuity.companion.transport.TransportMode.BLUETOOTH_ONLY ->
+            if (btConnected) "蓝牙直连 · ${btMacName ?: "Mac"}" else "蓝牙直连模式 · 等待配对连接 Mac"
+        com.xiaomicontinuity.companion.transport.TransportMode.WIFI_ONLY ->
+            if (connectedAddress != null) "与 $connectedLabel 无缝协同" else "局域网模式 · 等待连接 Mac"
+    }
+    val topStatusLabel = when (transportMode) {
+        com.xiaomicontinuity.companion.transport.TransportMode.BLUETOOTH_ONLY ->
+            if (btConnected) "蓝牙已连" else "未连接"
+        com.xiaomicontinuity.companion.transport.TransportMode.WIFI_ONLY ->
+            if (connectedAddress != null) "已连接" else "未连接"
+    }
+
     Scaffold(
         containerColor = ContinuityColors.PageBg,
         topBar = {
@@ -427,14 +521,14 @@ fun CompanionApp() {
                             color = ContinuityColors.TextPrimary
                         )
                         Text(
-                            text = if (connectedAddress != null) "与 $connectedLabel 无缝协同" else "局域网跨设备协同伴侣",
+                            text = topSubtitle,
                             style = MaterialTheme.typography.labelSmall,
                             color = ContinuityColors.TextSecondary
                         )
                     }
                 },
                 actions = {
-                    val isConn = connectedAddress != null
+                    val isConn = effectiveConnected
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = if (isConn) ContinuityColors.SuccessTint else ContinuityColors.BrandBlueTint,
@@ -452,7 +546,7 @@ fun CompanionApp() {
                                     .background(if (isConn) ContinuityColors.Success else ContinuityColors.BrandBlue)
                             )
                             Text(
-                                text = if (isConn) "已连接" else "未连接",
+                                text = topStatusLabel,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (isConn) ContinuityColors.SuccessText else ContinuityColors.BrandBlue
@@ -503,6 +597,8 @@ fun CompanionApp() {
         ) {
             when (currentTab) {
                 CompanionTab.Connect -> ConnectTabContent(
+                    transportMode = transportMode,
+                    btConnected = btConnected,
                     isDiscovering = isDiscovering,
                     statusText = statusText,
                     discoveredMacs = discoveredMacs,
@@ -564,6 +660,8 @@ fun CompanionApp() {
                 )
 
                 CompanionTab.Notifications -> NotificationsTabContent(
+                    transportMode = transportMode,
+                    onTransportModeChange = { transportMode = it },
                     enabled = notificationForwardEnabled,
                     listenerGranted = notificationListenerGranted,
                     serviceBound = notificationServiceBound,
@@ -636,9 +734,45 @@ fun CompanionApp() {
                         }
                     },
                     testStatusFeedback = statusText,
-                    canSendLogToMac = connectedAddress != null || connectionStore.lastConnected() != null,
+                    canSendLogToMac = if (transportMode == com.xiaomicontinuity.companion.transport.TransportMode.BLUETOOTH_ONLY) {
+                        btConnected
+                    } else {
+                        connectedAddress != null || connectionStore.lastConnected() != null
+                    },
                     onSendLogToMac = { onFeedback ->
                         if (!BuildConfig.ENABLE_DEV_LOGS) return@NotificationsTabContent
+                        if (transportMode == com.xiaomicontinuity.companion.transport.TransportMode.BLUETOOTH_ONLY) {
+                            if (!btConnected) {
+                                onFeedback("请先通过蓝牙直连 Mac 后再发送日志")
+                                return@NotificationsTabContent
+                            }
+                            val btAddr = btMacAddress ?: connectionStore.lastBluetoothMac()?.address.orEmpty()
+                            val btName = btMacName ?: connectionStore.lastBluetoothMac()?.label ?: "Mac"
+                            val btToken = connectionStore.tokenForBluetooth(btAddr) ?: connectionStore.activeAuthToken()
+                            onFeedback("正在通过蓝牙发送日志到 $btName…")
+                            scope.launch {
+                                AppLogger.log(context, "Logger", "用户触发蓝牙一键发送日志到 Mac ($btName)")
+                                val result = fileTransferManager.sendLocalFileViaBluetooth(
+                                    context = context,
+                                    file = AppLogger.logFile(context),
+                                    targetLabel = btName,
+                                    fromDevice = DeviceStatusCollector.friendlyDeviceName(context),
+                                    deviceId = connectionStore.deviceId(),
+                                    authToken = btToken,
+                                    onRecordUpdate = { record -> upsertRecord(record) }
+                                )
+                                if (result.isSuccess) {
+                                    AppLogger.log(context, "Logger", "日志文件已通过蓝牙发送到 Mac ($btName)")
+                                    onFeedback("已通过蓝牙发送到 $btName")
+                                } else {
+                                    val err = result.exceptionOrNull()?.message ?: "发送失败"
+                                    AppLogger.log(context, "Logger", "蓝牙日志文件发送失败：$err", result.exceptionOrNull())
+                                    onFeedback("发送失败：$err")
+                                }
+                            }
+                            return@NotificationsTabContent
+                        }
+
                         val targetAddr = connectedAddress ?: connectionStore.lastConnected()?.ipAddress?.let {
                             runCatching { InetAddress.getByName(it) }.getOrNull()
                         }
@@ -674,6 +808,9 @@ fun CompanionApp() {
                 )
 
                 CompanionTab.Files -> FilesTabContent(
+                    transportMode = transportMode,
+                    btConnected = btConnected,
+                    btMacName = btMacName,
                     connectedMac = connectedLabel.ifBlank { null },
                     foundAddress = connectedAddress,
                     localIp = localIp,
@@ -690,6 +827,8 @@ fun CompanionApp() {
 
 @Composable
 private fun ConnectTabContent(
+    transportMode: com.xiaomicontinuity.companion.transport.TransportMode,
+    btConnected: Boolean,
     isDiscovering: Boolean,
     statusText: String,
     discoveredMacs: List<UdpDiscovery.DiscoveredMac>,
@@ -748,6 +887,12 @@ private fun ConnectTabContent(
         else -> "idle"
     }
 
+    val isBluetoothPrimaryStage =
+        transportMode == com.xiaomicontinuity.companion.transport.TransportMode.BLUETOOTH_ONLY
+
+    if (isBluetoothPrimaryStage) {
+        BluetoothPrimaryStageCard()
+    } else {
     // 顶部流体光环主舞台卡片
     ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
@@ -1033,9 +1178,10 @@ private fun ConnectTabContent(
             }
         }
     }
+    }
 
     // 发现的 Mac 列表（<=4 台已由顶部雷达环绕舞台直接承载，仅 >4 台时展开完整兜底列表）
-    if (orderedDiscoveredMacs.size > 4) {
+    if (!isBluetoothPrimaryStage && orderedDiscoveredMacs.size > 4) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
                 text = "全部附近的 Mac 设备（${orderedDiscoveredMacs.size}）",
@@ -1187,7 +1333,8 @@ private fun ConnectTabContent(
         }
     }
 
-    // 手动输入 IP（默认折叠收纳，避免干扰主视觉）
+    // 手动输入 IP（仅蓝牙模式下隐藏，避免干扰蓝牙直连主视觉）
+    if (transportMode != com.xiaomicontinuity.companion.transport.TransportMode.BLUETOOTH_ONLY) {
     ContinuityCard(padding = 14.dp, cornerRadius = 18.dp) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1238,6 +1385,8 @@ private fun ConnectTabContent(
             }
         }
     }
+    }
+
 }
 
 @Composable
@@ -1310,6 +1459,8 @@ private fun CapabilityTile(
 
 @Composable
 private fun NotificationsTabContent(
+    transportMode: com.xiaomicontinuity.companion.transport.TransportMode,
+    onTransportModeChange: (com.xiaomicontinuity.companion.transport.TransportMode) -> Unit,
     enabled: Boolean,
     listenerGranted: Boolean,
     serviceBound: Boolean,
@@ -1335,7 +1486,15 @@ private fun NotificationsTabContent(
     var logActionHint by remember { mutableStateOf<String?>(null) }
     val logFilePath = remember { AppLogger.logFile(context).absolutePath }
     var testExpanded by remember { mutableStateOf(false) }
-    var keepAliveExpanded by remember { mutableStateOf(false) }
+
+    // 连接方式偏好卡片（局域网 Wi-Fi / 蓝牙直连）
+    TransportModePreferenceCard(
+        selectedMode = transportMode,
+        onSelectMode = onTransportModeChange
+    )
+
+    // 后台存活与电池策略卡片（快捷跳转省电策略 / 自启动管理 / 应用详情）
+    KeepAliveAndBatteryCard()
 
     ContinuityCard(padding = 16.dp, cornerRadius = 20.dp) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1628,32 +1787,6 @@ private fun NotificationsTabContent(
                     }
                 }
             }
-
-            HorizontalDivider(color = ContinuityColors.Divider)
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "后台保活设置指引",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = ContinuityColors.TextPrimary
-                )
-                TextButton(onClick = { keepAliveExpanded = !keepAliveExpanded }) {
-                    Text(if (keepAliveExpanded) "收起" else "查看")
-                }
-            }
-            AnimatedVisibility(visible = keepAliveExpanded) {
-                Text(
-                    text = "为保证息屏后仍能实时转发通知与来电，请在系统应用详情中开启「自启动」与「省电策略：无限制」，并在多任务界面锁定本应用。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = ContinuityColors.TextSecondary,
-                    modifier = Modifier.padding(bottom = 4.dp)
-                )
-            }
         }
     }
 
@@ -1793,7 +1926,73 @@ private fun NotificationsTabContent(
 }
 
 @Composable
+private fun KeepAliveAndBatteryCard() {
+    val context = LocalContext.current
+    var actionHint by remember { mutableStateOf<String?>(null) }
+
+    ContinuityCard(padding = 16.dp, cornerRadius = 20.dp) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = "后台存活与电池策略",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ContinuityColors.TextPrimary
+                )
+                Text(
+                    text = "快捷跳转系统设置，避免息屏后被系统冻结断连",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ContinuityColors.TextSecondary
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        actionHint = KeepAliveHelper.openOemBatteryStrategy(context)
+                    },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                ) {
+                    Text("省电策略", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = {
+                        val opened = KeepAliveHelper.openAppDetails(context)
+                        actionHint = if (opened) "已打开系统应用详情页" else "无法打开应用详情页"
+                    },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                ) {
+                    Text("应用详情", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                }
+            }
+
+            if (!actionHint.isNullOrBlank()) {
+                Text(
+                    text = actionHint!!,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ContinuityColors.BrandBlue
+                )
+            }
+
+            Text(
+                text = "提示：建议将省电策略设为「无限制」，并在最近任务卡片下滑锁定本应用。",
+                style = MaterialTheme.typography.labelSmall,
+                color = ContinuityColors.TextSecondary
+            )
+        }
+    }
+}
+
+@Composable
 private fun FilesTabContent(
+    transportMode: com.xiaomicontinuity.companion.transport.TransportMode,
+    btConnected: Boolean,
+    btMacName: String?,
     connectedMac: String?,
     foundAddress: InetAddress?,
     localIp: String?,
@@ -1806,6 +2005,8 @@ private fun FilesTabContent(
     val context = LocalContext.current
     val transferScope = rememberCoroutineScope()
     var transferClipHint by remember { mutableStateOf<String?>(null) }
+    val isBluetoothMode = transportMode == com.xiaomicontinuity.companion.transport.TransportMode.BLUETOOTH_ONLY
+    val canSendFile = if (isBluetoothMode) btConnected else (foundAddress != null)
 
     ContinuityCard(padding = 16.dp, cornerRadius = 22.dp) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1816,16 +2017,24 @@ private fun FilesTabContent(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "局域网极速互传",
+                        text = if (isBluetoothMode) "蓝牙文件传输" else "局域网极速互传",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = ContinuityColors.TextPrimary
                     )
                     Text(
-                        text = if (connectedMac != null) {
-                            "已连接 $connectedMac · 原画质直传"
+                        text = if (isBluetoothMode) {
+                            if (btConnected) {
+                                "蓝牙直连 · ${btMacName ?: "Mac"}（单文件上限 20MB）"
+                            } else {
+                                "请先在「首页」蓝牙直连一台 Mac"
+                            }
                         } else {
-                            "请先在「首页」连接一台 Mac"
+                            if (connectedMac != null) {
+                                "已连接 $connectedMac · 原画质直传"
+                            } else {
+                                "请先在「首页」连接一台 Mac"
+                            }
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = ContinuityColors.TextSecondary
@@ -1833,23 +2042,39 @@ private fun FilesTabContent(
                 }
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = if (receiverReady) ContinuityColors.SuccessTint else ContinuityColors.WarningTint
+                    color = if (isBluetoothMode) {
+                        if (btConnected) ContinuityColors.SuccessTint else ContinuityColors.WarningTint
+                    } else {
+                        if (receiverReady) ContinuityColors.SuccessTint else ContinuityColors.WarningTint
+                    }
                 ) {
                     Text(
-                        text = if (receiverReady) "就绪" else "未启动",
+                        text = if (isBluetoothMode) {
+                            if (btConnected) "蓝牙就绪" else "未连接"
+                        } else {
+                            if (receiverReady) "就绪" else "未启动"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (receiverReady) ContinuityColors.SuccessText else ContinuityColors.Warning,
+                        color = if (isBluetoothMode) {
+                            if (btConnected) ContinuityColors.SuccessText else ContinuityColors.Warning
+                        } else {
+                            if (receiverReady) ContinuityColors.SuccessText else ContinuityColors.Warning
+                        },
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
             }
 
             Text(
-                text = buildString {
-                    append("接收保存至 Download/AndroidToMac")
-                    if (!receiverError.isNullOrBlank()) {
-                        append("\n接收服务异常：$receiverError")
+                text = if (isBluetoothMode) {
+                    "通过经典蓝牙 RFCOMM 分片发送至 Mac 接收目录（适合截图、日志、文档）"
+                } else {
+                    buildString {
+                        append("接收保存至 Download/AndroidToMac")
+                        if (!receiverError.isNullOrBlank()) {
+                            append("\n接收服务异常：$receiverError")
+                        }
                     }
                 },
                 style = MaterialTheme.typography.labelSmall,
@@ -1858,14 +2083,17 @@ private fun FilesTabContent(
 
             Button(
                 onClick = onPickFileClick,
-                enabled = foundAddress != null,
+                enabled = canSendFile,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = ContinuityColors.BrandBlue)
             ) {
                 Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("选择手机文件发送到 Mac", fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (isBluetoothMode) "通过蓝牙发送文件到 Mac" else "选择手机文件发送到 Mac",
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }

@@ -46,6 +46,8 @@ object HeartbeatManager {
     private var consecutiveFailures: Int = 0
     @Volatile
     private var wasOnline: Boolean = false
+    @Volatile
+    private var lastActiveTransport: ActiveTransport? = null
 
     private val windowLock = Any()
     private val recentResults = ArrayDeque<Boolean>(WINDOW_SIZE)
@@ -61,8 +63,14 @@ object HeartbeatManager {
 
         scope.launch {
             while (true) {
-                val delayMs = if (!DeviceStatusCollector.isLanReachableNetwork(appCtx)) {
-                    // 非局域网环境直接静默等待网络回调唤醒，零发包
+                val store = ConnectionStore(appCtx)
+                val mode = store.transportMode()
+                val canRun = when (mode) {
+                    TransportMode.WIFI_ONLY -> DeviceStatusCollector.isLanReachableNetwork(appCtx)
+                    // 蓝牙模式仅在物理与业务通道均已连接时发送心跳，绝不由心跳触发自动建连
+                    TransportMode.BLUETOOTH_ONLY -> BluetoothRfcommClient.isConnected.value
+                }
+                val delayMs = if (!canRun) {
                     60_000L
                 } else {
                     val outcome = sendHeartbeatOnce(appCtx)
@@ -103,15 +111,24 @@ object HeartbeatManager {
         }
     }
 
-    private fun sendHeartbeatOnce(context: Context): Outcome {
+    private suspend fun sendHeartbeatOnce(context: Context): Outcome {
         val store = ConnectionStore(context)
-        val target = store.lastConnected() ?: return Outcome.SKIPPED
-        val token = target.authToken?.takeIf { it.isNotBlank() } ?: return Outcome.SKIPPED
+        val token = store.activeAuthToken() ?: return Outcome.SKIPPED
+        val targetLabel = store.lastConnected()?.label
+            ?: store.lastBluetoothMac()?.label
+            ?: return Outcome.SKIPPED
 
         val snapshot = DeviceStatusCollector.collect(context)
         val seq = seqCounter.incrementAndGet()
         val sentAt = System.currentTimeMillis()
+        val reqId = java.util.UUID.randomUUID().toString()
+        val effectiveNetwork = if (store.transportMode() == TransportMode.BLUETOOTH_ONLY) {
+            "bluetooth"
+        } else {
+            snapshot.networkType
+        }
         val request = Protocol.HeartbeatRequest(
+            reqId = reqId,
             deviceId = store.deviceId(),
             authToken = token,
             fromDevice = DeviceStatusCollector.friendlyDeviceName(context),
@@ -120,57 +137,64 @@ object HeartbeatManager {
             batteryLevel = snapshot.batteryLevel,
             isCharging = snapshot.isCharging,
             bluetoothEnabled = snapshot.bluetoothEnabled,
-            networkType = snapshot.networkType,
+            networkType = effectiveNetwork,
             lastRttMs = lastRttMs,
             packetLossRate = currentPacketLossRate(),
             notificationListenerBound = NotificationForwardService.listenerConnected.value
         )
 
         return try {
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(target.ipAddress, Protocol.MESSAGE_PORT), CONNECT_TIMEOUT_MS)
-                socket.soTimeout = READ_TIMEOUT_MS
+            val pair = TransportRouter.sendRequestAndAwaitReply(
+                context = context,
+                reqId = reqId,
+                json = request.toJson(),
+                timeoutMs = CONNECT_TIMEOUT_MS
+            )
+            if (pair == null) {
+                recordSample(success = false)
+                handleFailure(context, "Mac 未返回心跳应答")
+                return Outcome.FAILED
+            }
 
-                val out = socket.getOutputStream()
-                out.write((request.toJson() + "\n").toByteArray(Charsets.UTF_8))
-                out.flush()
-
-                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
-                val line = reader.readLine()
-                if (line.isNullOrBlank()) {
-                    recordSample(success = false)
-                    handleFailure(context, "Mac 未返回心跳应答")
-                    return Outcome.FAILED
+            val (activeTransport, line) = pair
+            val resp = Protocol.HeartbeatResponse.fromJson(line)
+            when (resp.status) {
+                "ok" -> {
+                    val rtt = (System.currentTimeMillis() - resp.echoSentAtMillis).coerceIn(0L, 9999L).toInt()
+                    lastRttMs = rtt
+                    recordSample(success = true)
+                    consecutiveFailures = 0
+                    if (!wasOnline) {
+                        wasOnline = true
+                        AppLogger.log(context, "Heartbeat", "与 $targetLabel 心跳已建立（${activeTransport.label} · RTT=${rtt}ms）")
+                    } else if (lastActiveTransport != null && lastActiveTransport != activeTransport) {
+                        AppLogger.log(
+                            context,
+                            "Heartbeat",
+                            "与 $targetLabel 心跳通道已切换：${lastActiveTransport!!.label} -> ${activeTransport.label}（RTT=${rtt}ms）"
+                        )
+                    }
+                    lastActiveTransport = activeTransport
+                    resp.pendingClipboard?.let { clip ->
+                        ClipboardSyncHelper.applyIncomingFromMac(context, clip)
+                    }
+                    Outcome.OK
                 }
-
-                val resp = Protocol.HeartbeatResponse.fromJson(line)
-                when (resp.status) {
-                    "ok" -> {
-                        val rtt = (System.currentTimeMillis() - resp.echoSentAtMillis).coerceIn(0L, 9999L).toInt()
-                        lastRttMs = rtt
-                        recordSample(success = true)
-                        consecutiveFailures = 0
-                        if (!wasOnline) {
-                            wasOnline = true
-                            AppLogger.log(context, "Heartbeat", "与 ${target.label} 心跳已建立（RTT=${rtt}ms）")
-                        }
-                        resp.pendingClipboard?.let { clip ->
-                            ClipboardSyncHelper.applyIncomingFromMac(context, clip)
-                        }
-                        Outcome.OK
+                "unauthorized" -> {
+                    if (wasOnline) {
+                        wasOnline = false
+                        AppLogger.log(context, "Heartbeat", "心跳鉴权被拒绝，需重新配对")
                     }
-                    "unauthorized" -> {
-                        if (wasOnline) {
-                            wasOnline = false
-                            AppLogger.log(context, "Heartbeat", "心跳鉴权被拒绝，需重新配对")
-                        }
-                        Outcome.UNAUTHORIZED
+                    store.clearAuthToken(BluetoothRfcommClient.connectedMacAddress.value)
+                    if (activeTransport == ActiveTransport.BLUETOOTH) {
+                        BluetoothRfcommClient.markAuthRejected(context, "心跳鉴权被拒绝，请重新配对")
                     }
-                    else -> {
-                        recordSample(success = false)
-                        handleFailure(context, "心跳返回异常状态：${resp.status}")
-                        Outcome.FAILED
-                    }
+                    Outcome.UNAUTHORIZED
+                }
+                else -> {
+                    recordSample(success = false)
+                    handleFailure(context, "心跳返回异常状态：${resp.status}")
+                    Outcome.FAILED
                 }
             }
         } catch (err: Exception) {
@@ -213,9 +237,11 @@ object HeartbeatManager {
                 .build()
             cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    // Wi-Fi 恢复时确保反向指令服务存活并立即探测重连
-                    CommandReceiver.start(context)
-                    triggerNow()
+                    // 仅在局域网模式下确保反向指令服务存活并探测重连
+                    if (ConnectionStore(context).transportMode() == TransportMode.WIFI_ONLY) {
+                        CommandReceiver.start(context)
+                        triggerNow()
+                    }
                 }
             })
         }

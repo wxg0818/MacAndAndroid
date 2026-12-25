@@ -50,6 +50,7 @@ enum ConnectionTransportType: String {
     case wifi = "Wi-Fi"
     case usb = "USB"
     case tailscale = "Tailscale"
+    case bluetooth = "蓝牙"
 
     var systemImage: String {
         switch self {
@@ -57,6 +58,28 @@ enum ConnectionTransportType: String {
         case .wifi: return "wifi"
         case .usb: return "cable.connector"
         case .tailscale: return "network"
+        case .bluetooth: return "dot.radiowaves.left.and.right"
+        }
+    }
+}
+
+enum TransportPreferenceMode: String, CaseIterable, Identifiable {
+    case wifiOnly = "wifi_only"
+    case bluetoothOnly = "bluetooth_only"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .wifiOnly: return "局域网 Wi-Fi"
+        case .bluetoothOnly: return "蓝牙直连"
+        }
+    }
+
+    var detailText: String {
+        switch self {
+        case .wifiOnly: return "仅监听局域网端口（UDP 38899 / TCP 38900-38901），关闭蓝牙服务"
+        case .bluetoothOnly: return "仅监听经典蓝牙 RFCOMM，关闭局域网发现与 TCP 监听"
         }
     }
 }
@@ -68,6 +91,7 @@ struct ReceivedNotificationItem: Identifiable, Equatable {
     let title: String?
     let text: String
     let receivedAt: Date
+    var isRead: Bool
 
     init(
         id: UUID = UUID(),
@@ -75,7 +99,8 @@ struct ReceivedNotificationItem: Identifiable, Equatable {
         appName: String? = nil,
         title: String? = nil,
         text: String,
-        receivedAt: Date = Date()
+        receivedAt: Date = Date(),
+        isRead: Bool = false
     ) {
         self.id = id
         self.fromDevice = fromDevice
@@ -83,6 +108,7 @@ struct ReceivedNotificationItem: Identifiable, Equatable {
         self.title = title
         self.text = text
         self.receivedAt = receivedAt
+        self.isRead = isRead
     }
 
     var isSms: Bool {
@@ -189,7 +215,7 @@ struct CallRecordItem: Identifiable {
 
     var displayCaller: String {
         if let name = contactName, !name.isEmpty {
-            return "\(name)（\(phoneNumber)）"
+            return phoneNumber.isEmpty ? name : "\(name)（\(phoneNumber)）"
         }
         return phoneNumber.isEmpty ? "未知来电" : phoneNumber
     }
@@ -219,6 +245,36 @@ final class AppState: ObservableObject {
     @Published var discoveryReady: Bool = false
     @Published var messageReady: Bool = false
     @Published var fileServerReady: Bool = false
+    @Published var bluetoothServerReady: Bool = false
+    @Published var bluetoothConnected: Bool = false
+    @Published var bluetoothServerError: String? = nil
+    @Published var lastPeerBluetoothAddress: String? = nil
+    @Published var preferredTransportMode: TransportPreferenceMode = {
+        let raw = UserDefaults.standard.string(forKey: "com.xiaomicontinuity.transportMode.v1") ?? "wifi_only"
+        // 兼容旧版 "auto" 配置，统一迁移为局域网模式
+        return TransportPreferenceMode(rawValue: raw) ?? .wifiOnly
+    }() {
+        didSet {
+            UserDefaults.standard.set(preferredTransportMode.rawValue, forKey: "com.xiaomicontinuity.transportMode.v1")
+            applyTransportMode(preferredTransportMode)
+        }
+    }
+
+    /// 严格按当前连接模式互斥启停局域网服务与蓝牙 RFCOMM 服务。
+    func applyTransportMode(_ mode: TransportPreferenceMode) {
+        switch mode {
+        case .wifiOnly:
+            BluetoothRfcommServer.shared.stop()
+            DiscoveryResponder.shared.start()
+            MessageListener.shared.start()
+            FileTransferService.shared.start()
+        case .bluetoothOnly:
+            DiscoveryResponder.shared.stop()
+            MessageListener.shared.stop()
+            FileTransferService.shared.stop()
+            BluetoothRfcommServer.shared.start()
+        }
+    }
     @Published var menuBarReady: Bool = true
     @Published var lastConnectedDevice: String? = nil
     @Published var lastPeerHost: String? = nil
@@ -227,7 +283,15 @@ final class AppState: ObservableObject {
     /// 这个状态专门由握手协议设置，不依赖"用户发过一条测试消息"这个前提条件。
     @Published var handshakedPhoneName: String? = nil
     @Published var handshakedPhoneFilePort: Int? = nil
-    @Published var selectedTab: SidebarTab = .home
+    @Published var selectedTab: SidebarTab = .home {
+        didSet {
+            if selectedTab == .messages {
+                markSmsAsRead()
+            } else if selectedTab == .notifications {
+                markAllNotificationsAsRead()
+            }
+        }
+    }
     @Published var settingsSubTab: SettingsSubTab = .general
     @Published var activeNotificationDetail: ReceivedNotificationItem? = nil
     @Published var toastBanner: ReceivedNotificationItem? = nil
@@ -263,6 +327,7 @@ final class AppState: ObservableObject {
     @Published var rttMs: Int? = nil
     @Published var packetLossRate: Double? = nil
     @Published var lastHeartbeatAt: Date? = nil
+    @Published var lastHeartbeatTransport: ConnectionTransportType = .none
     @Published var lastConnectionError: String? = nil
     @Published var phoneNotificationListenerBound: Bool? = nil
     @Published var hasPendingClipboardForPhone: Bool = false
@@ -279,7 +344,9 @@ final class AppState: ObservableObject {
     private let maxCallHistory = 100
     private let heartbeatOfflineThreshold: TimeInterval = 75
     private let legacyIdleOfflineThreshold: TimeInterval = 300
+    private let incomingCallAutoDismissSeconds: TimeInterval = 60
     private var toastDismissWorkItem: DispatchWorkItem? = nil
+    private var activeCallTimeoutWorkItem: DispatchWorkItem? = nil
     private var presenceTimer: Timer? = nil
     private var wakeObserver: NSObjectProtocol? = nil
 
@@ -325,11 +392,13 @@ final class AppState: ObservableObject {
         if let lastHb = self.lastHeartbeatAt {
             if current.timeIntervalSince(lastHb) > heartbeatOfflineThreshold {
                 self.connectionStatus = .offline
+                self.clearActiveCallDueToTimeoutOrOffline(reason: "设备离线")
                 AppLog.shared.append("设备已离线（超过 \(Int(heartbeatOfflineThreshold)) 秒未收到心跳）：\(self.lastConnectedDevice ?? "未知设备")")
             }
         } else if let lastSeen = self.lastSeenAt {
             if current.timeIntervalSince(lastSeen) > legacyIdleOfflineThreshold {
                 self.connectionStatus = .offline
+                self.clearActiveCallDueToTimeoutOrOffline(reason: "设备离线")
                 AppLog.shared.append("设备长时间未活跃（超过 \(Int(legacyIdleOfflineThreshold / 60)) 分钟），已切换为离线状态")
             }
         }
@@ -337,6 +406,48 @@ final class AppState: ObservableObject {
 
     var smsNotifications: [ReceivedNotificationItem] {
         notifications.filter { $0.isSms }
+    }
+
+    var unreadSmsCount: Int {
+        notifications.reduce(0) { $0 + (($1.isSms && !$1.isRead) ? 1 : 0) }
+    }
+
+    var unreadNotificationCount: Int {
+        notifications.reduce(0) { $0 + (!$1.isRead ? 1 : 0) }
+    }
+
+    func markSmsAsRead() {
+        DispatchQueue.main.async {
+            var changed = false
+            for idx in self.notifications.indices where self.notifications[idx].isSms && !self.notifications[idx].isRead {
+                self.notifications[idx].isRead = true
+                changed = true
+            }
+            if changed {
+                self.objectWillChange.send()
+            }
+        }
+    }
+
+    func markAllNotificationsAsRead() {
+        DispatchQueue.main.async {
+            var changed = false
+            for idx in self.notifications.indices where !self.notifications[idx].isRead {
+                self.notifications[idx].isRead = true
+                changed = true
+            }
+            if changed {
+                self.objectWillChange.send()
+            }
+        }
+    }
+
+    func markNotificationAsRead(_ id: UUID) {
+        DispatchQueue.main.async {
+            if let idx = self.notifications.firstIndex(where: { $0.id == id }), !self.notifications[idx].isRead {
+                self.notifications[idx].isRead = true
+            }
+        }
     }
 
     var recentActivities: [RecentActivityItem] {
@@ -422,6 +533,25 @@ final class AppState: ObservableObject {
         DispatchQueue.main.async { self.fileServerReady = ready }
     }
 
+    func setBluetoothState(
+        serverReady: Bool,
+        connected: Bool,
+        peerAddress: String?,
+        error: String? = nil
+    ) {
+        DispatchQueue.main.async {
+            self.bluetoothServerReady = serverReady
+            self.bluetoothConnected = connected
+            self.bluetoothServerError = serverReady ? nil : error
+            if let peerAddress, !peerAddress.isEmpty {
+                self.lastPeerBluetoothAddress = peerAddress
+            }
+            if !connected && self.reportedTransport == .bluetooth && self.connectionStatus == .connected {
+                self.connectionStatus = .offline
+            }
+        }
+    }
+
     func recordConnectionError(_ message: String) {
         DispatchQueue.main.async { self.lastConnectionError = message }
     }
@@ -437,31 +567,45 @@ final class AppState: ObservableObject {
 
     /// 握手成功后调用：立即把顶部状态切到"已连接"，并把手机 IP 记为文件互传的默认目标，
     /// 不必像以前那样靠"发一条测试消息"才能触发识别。
-    func recordHandshake(phoneName: String, phoneIp: String, filePort: Int) {
+    func recordHandshake(
+        phoneName: String,
+        phoneIp: String?,
+        filePort: Int,
+        transport: ConnectionTransportType = .wifi
+    ) {
         DispatchQueue.main.async {
             let current = Date()
             self.handshakedPhoneName = phoneName
             self.handshakedPhoneFilePort = filePort
             self.lastConnectedDevice = phoneName
-            self.lastPeerHost = phoneIp
+            if let phoneIp, !phoneIp.isEmpty {
+                self.lastPeerHost = phoneIp
+            }
             self.lastSeenAt = current
             self.now = current
             self.connectionStatus = .connected
-            if self.reportedTransport == .none {
-                self.reportedTransport = .wifi
-            }
+            self.reportedTransport = transport
             self.lastConnectionError = nil
         }
     }
 
-    func recordHeartbeat(_ request: HeartbeatRequest, peerHost: String?) {
+    func recordHeartbeat(
+        _ request: HeartbeatRequest,
+        peerHost: String?,
+        peerBluetoothAddress: String? = nil,
+        overrideTransport: ConnectionTransportType? = nil
+    ) {
         DispatchQueue.main.async {
             let current = Date()
             let wasOfflineOrNew = (self.connectionStatus != .connected)
+            let previousTransport = self.reportedTransport
 
             self.lastConnectedDevice = request.fromDevice
             if let peerHost, !peerHost.isEmpty {
                 self.lastPeerHost = peerHost
+            }
+            if let peerBluetoothAddress, !peerBluetoothAddress.isEmpty {
+                self.lastPeerBluetoothAddress = peerBluetoothAddress
             }
             self.lastHeartbeatAt = current
             self.lastSeenAt = current
@@ -487,17 +631,51 @@ final class AppState: ObservableObject {
             if let bound = request.notificationListenerBound {
                 self.phoneNotificationListenerBound = bound
             }
-            if let net = request.networkType?.lowercased() {
-                switch net {
-                case "usb": self.reportedTransport = .usb
-                case "tailscale": self.reportedTransport = .tailscale
-                case "wifi": self.reportedTransport = .wifi
-                default: break
+
+            let resolvedTransport: ConnectionTransportType
+            if let overrideTransport {
+                resolvedTransport = overrideTransport
+            } else {
+                switch request.networkType?.lowercased() {
+                case "usb": resolvedTransport = .usb
+                case "tailscale": resolvedTransport = .tailscale
+                case "bluetooth": resolvedTransport = .bluetooth
+                default: resolvedTransport = .wifi
                 }
+            }
+            self.reportedTransport = resolvedTransport
+            self.lastHeartbeatTransport = resolvedTransport
+
+            let transportDetail: String
+            switch resolvedTransport {
+            case .bluetooth:
+                if let addr = self.lastPeerBluetoothAddress, !addr.isEmpty {
+                    transportDetail = "蓝牙 · \(addr)"
+                } else {
+                    transportDetail = "蓝牙"
+                }
+            case .wifi:
+                if let host = peerHost, !host.isEmpty {
+                    transportDetail = "局域网 Wi-Fi · \(host)"
+                } else {
+                    transportDetail = "局域网 Wi-Fi"
+                }
+            case .tailscale:
+                if let host = peerHost, !host.isEmpty {
+                    transportDetail = "Tailscale · \(host)"
+                } else {
+                    transportDetail = "Tailscale"
+                }
+            case .usb:
+                transportDetail = "USB"
+            case .none:
+                transportDetail = "未知通道"
             }
 
             if wasOfflineOrNew {
-                AppLog.shared.append("设备心跳已恢复在线：\(request.fromDevice)")
+                AppLog.shared.append("设备心跳已恢复在线：\(request.fromDevice)（\(transportDetail)）")
+            } else if previousTransport != .none && previousTransport != resolvedTransport {
+                AppLog.shared.append("设备心跳通道已切换：\(request.fromDevice)（\(previousTransport.rawValue) -> \(transportDetail)）")
             }
         }
     }
@@ -526,7 +704,13 @@ final class AppState: ObservableObject {
             if let peerHost, !peerHost.isEmpty {
                 self.lastPeerHost = peerHost
             }
-            self.notifications.insert(item, at: 0)
+            var storedItem = item
+            let isViewingTargetTab = NSApplication.shared.isActive &&
+                ((storedItem.isSms && self.selectedTab == .messages) || self.selectedTab == .notifications)
+            if isViewingTargetTab {
+                storedItem.isRead = true
+            }
+            self.notifications.insert(storedItem, at: 0)
             if self.notifications.count > self.maxNotifications {
                 self.notifications.removeLast(self.notifications.count - self.maxNotifications)
             }
@@ -591,6 +775,9 @@ final class AppState: ObservableObject {
 
     func openNotificationDetail(_ item: ReceivedNotificationItem) {
         DispatchQueue.main.async {
+            if let idx = self.notifications.firstIndex(where: { $0.id == item.id }) {
+                self.notifications[idx].isRead = true
+            }
             self.selectedTab = item.isSms ? .messages : .notifications
             self.activeNotificationDetail = item
         }
@@ -727,6 +914,7 @@ final class AppState: ObservableObject {
                     if let idx = self.callHistory.firstIndex(where: { $0.id == existing.id }) {
                         self.callHistory[idx] = updated
                     }
+                    self.scheduleActiveCallTimeout(for: updated.id)
                     return
                 }
                 let record = CallRecordItem(
@@ -742,8 +930,11 @@ final class AppState: ObservableObject {
                 if self.callHistory.count > self.maxCallHistory {
                     self.callHistory.removeLast(self.callHistory.count - self.maxCallHistory)
                 }
+                self.scheduleActiveCallTimeout(for: record.id)
                 AppLog.shared.append("收到来电提醒：\(record.displayCaller)")
             case "offhook":
+                self.activeCallTimeoutWorkItem?.cancel()
+                self.activeCallTimeoutWorkItem = nil
                 if let active = self.activeCall {
                     if let idx = self.callHistory.firstIndex(where: { $0.id == active.id }) {
                         self.callHistory[idx].state = "offhook"
@@ -751,6 +942,8 @@ final class AppState: ObservableObject {
                 }
                 self.activeCall = nil
             default: // idle
+                self.activeCallTimeoutWorkItem?.cancel()
+                self.activeCallTimeoutWorkItem = nil
                 if let active = self.activeCall {
                     if let idx = self.callHistory.firstIndex(where: { $0.id == active.id }),
                        self.callHistory[idx].state == "ringing" {
@@ -762,8 +955,33 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func scheduleActiveCallTimeout(for callId: UUID) {
+        activeCallTimeoutWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.activeCall?.id == callId else { return }
+            self.clearActiveCallDueToTimeoutOrOffline(reason: "超过 \(Int(self.incomingCallAutoDismissSeconds)) 秒未收到续报")
+        }
+        activeCallTimeoutWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + incomingCallAutoDismissSeconds, execute: work)
+    }
+
+    private func clearActiveCallDueToTimeoutOrOffline(reason: String) {
+        activeCallTimeoutWorkItem?.cancel()
+        activeCallTimeoutWorkItem = nil
+        guard let active = self.activeCall else { return }
+        if let idx = self.callHistory.firstIndex(where: { $0.id == active.id }),
+           self.callHistory[idx].state == "ringing" {
+            self.callHistory[idx].state = "idle"
+        }
+        self.activeCall = nil
+        self.activeCallActionError = nil
+        AppLog.shared.append("来电悬浮提示已自动收起（\(reason)）")
+    }
+
     func markActiveCallRejected() {
         DispatchQueue.main.async {
+            self.activeCallTimeoutWorkItem?.cancel()
+            self.activeCallTimeoutWorkItem = nil
             if let active = self.activeCall,
                let idx = self.callHistory.firstIndex(where: { $0.id == active.id }) {
                 self.callHistory[idx].state = "rejected"
@@ -775,6 +993,8 @@ final class AppState: ObservableObject {
 
     func dismissActiveCall() {
         DispatchQueue.main.async {
+            self.activeCallTimeoutWorkItem?.cancel()
+            self.activeCallTimeoutWorkItem = nil
             self.activeCall = nil
             self.activeCallActionError = nil
         }

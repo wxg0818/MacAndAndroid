@@ -64,5 +64,8 @@ struct MessagesPane: View {
             }
         }
         .padding(DesignTokens.pagePadding)
+        .onAppear {
+            state.markSmsAsRead()
+        }
     }
 }

@@ -14,15 +14,19 @@ struct MenuBarView: View {
     }
 
     private var statusSubtitle: String {
+        let modeText = state.preferredTransportMode == .bluetoothOnly ? "蓝牙模式" : "局域网模式"
         switch state.connectionStatus {
         case .connected:
             let battery = state.batteryLevel.map { " · 电量 \($0)%" } ?? ""
             return "已连接 · \(state.connectionTransport.rawValue)\(battery)"
         case .offline:
             let last = state.lastSeenAt.map { TimeFormatters.relativeString(from: $0, now: state.now) } ?? "--"
-            return "设备已离线 · 上次活跃 \(last)"
+            return "\(modeText) · 已离线（\(last)）"
         case .unpaired:
-            return "局域网监听中（\(state.activeChannelCount)/3 通道）"
+            if state.preferredTransportMode == .bluetoothOnly {
+                return state.bluetoothServerReady ? "蓝牙模式 · RFCOMM 监听中" : "蓝牙模式 · 服务未就绪"
+            }
+            return "局域网模式 · 监听中（\(state.activeChannelCount)/3 通道）"
         }
     }
 

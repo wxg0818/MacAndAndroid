@@ -149,6 +149,177 @@ class FileTransferManager {
         }
     }
 
+    /**
+     * 通过经典蓝牙 RFCOMM 发送本地文件（如诊断日志）到 Mac（单文件上限 20 MB）。
+     */
+    suspend fun sendLocalFileViaBluetooth(
+        context: Context,
+        file: File,
+        targetLabel: String,
+        fromDevice: String,
+        deviceId: String? = null,
+        authToken: String? = null,
+        mimeType: String = "text/plain",
+        onRecordUpdate: (FileTransferRecord) -> Unit = {}
+    ): Result<FileTransferRecord> = withContext(Dispatchers.IO) {
+        if (!file.exists() || file.length() == 0L) {
+            return@withContext Result.failure(IllegalStateException("日志文件为空或不存在"))
+        }
+        val fileName = file.name
+        val fileSize = file.length()
+        var record = FileTransferRecord(
+            isIncoming = false,
+            peerDevice = "$targetLabel · 蓝牙",
+            fileName = fileName,
+            totalBytes = fileSize,
+            transferredBytes = 0L,
+            state = FileTransferState.IN_PROGRESS,
+            mimeType = mimeType
+        )
+        onRecordUpdate(record)
+        try {
+            FileInputStream(file).use { stream ->
+                val sendRes = BluetoothRfcommClient.sendFileStream(
+                    context = context,
+                    fileName = fileName,
+                    fileSize = fileSize,
+                    fromDevice = fromDevice,
+                    deviceId = deviceId,
+                    authToken = authToken,
+                    inputStream = stream,
+                    onProgress = { sent ->
+                        record = record.copy(transferredBytes = sent)
+                        onRecordUpdate(record)
+                    }
+                )
+                if (sendRes.isFailure) {
+                    val err = sendRes.exceptionOrNull() ?: IllegalStateException("蓝牙文件发送失败")
+                    val failed = record.copy(
+                        state = FileTransferState.FAILED,
+                        errorMessage = err.message ?: err.javaClass.simpleName
+                    )
+                    onRecordUpdate(failed)
+                    return@withContext Result.failure(err)
+                }
+                val completed = record.copy(
+                    transferredBytes = fileSize,
+                    state = FileTransferState.COMPLETED,
+                    savedLocationLabel = sendRes.getOrNull()
+                )
+                onRecordUpdate(completed)
+                Result.success(completed)
+            }
+        } catch (e: Exception) {
+            val failed = record.copy(
+                state = FileTransferState.FAILED,
+                errorMessage = e.message ?: e.javaClass.simpleName
+            )
+            onRecordUpdate(failed)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * 通过经典蓝牙 RFCOMM 发送用户从 SAF 选择的文件到 Mac（单文件上限 20 MB）。
+     */
+    suspend fun sendFileViaBluetooth(
+        context: Context,
+        uri: Uri,
+        targetLabel: String,
+        fromDevice: String,
+        deviceId: String? = null,
+        authToken: String? = null,
+        onRecordUpdate: (FileTransferRecord) -> Unit
+    ): Result<FileTransferRecord> = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        var fileName = "shared_file"
+        var fileSize = -1L
+        val mimeType = resolver.getType(uri)
+
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (nameIdx >= 0) {
+                    cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { fileName = it }
+                }
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    fileSize = cursor.getLong(sizeIdx)
+                }
+            }
+        }
+
+        var tempFile: File? = null
+        try {
+            if (fileSize < 0L) {
+                val cached = File(context.cacheDir, "bt_send_${UUID.randomUUID()}.tmp")
+                resolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(cached).use { output ->
+                        input.copyTo(output, chunkSize)
+                    }
+                } ?: return@withContext Result.failure(IllegalStateException("无法读取所选文件"))
+                tempFile = cached
+                fileSize = cached.length()
+            }
+
+            var record = FileTransferRecord(
+                isIncoming = false,
+                peerDevice = "$targetLabel · 蓝牙",
+                fileName = fileName,
+                totalBytes = fileSize,
+                transferredBytes = 0L,
+                state = FileTransferState.IN_PROGRESS,
+                savedUri = uri,
+                mimeType = mimeType
+            )
+            onRecordUpdate(record)
+
+            val inputStream: InputStream = tempFile?.let { FileInputStream(it) }
+                ?: resolver.openInputStream(uri)
+                ?: run {
+                    val failed = record.copy(state = FileTransferState.FAILED, errorMessage = "无法打开文件流")
+                    onRecordUpdate(failed)
+                    return@withContext Result.failure(IllegalStateException("无法打开文件流"))
+                }
+
+            inputStream.use { stream ->
+                val sendRes = BluetoothRfcommClient.sendFileStream(
+                    context = context,
+                    fileName = fileName,
+                    fileSize = fileSize,
+                    fromDevice = fromDevice,
+                    deviceId = deviceId,
+                    authToken = authToken,
+                    inputStream = stream,
+                    onProgress = { sent ->
+                        record = record.copy(transferredBytes = sent)
+                        onRecordUpdate(record)
+                    }
+                )
+                if (sendRes.isFailure) {
+                    val err = sendRes.exceptionOrNull() ?: IllegalStateException("蓝牙文件发送失败")
+                    val failed = record.copy(
+                        state = FileTransferState.FAILED,
+                        errorMessage = err.message ?: err.javaClass.simpleName
+                    )
+                    onRecordUpdate(failed)
+                    return@withContext Result.failure(err)
+                }
+                val completed = record.copy(
+                    transferredBytes = fileSize,
+                    state = FileTransferState.COMPLETED,
+                    savedLocationLabel = sendRes.getOrNull()
+                )
+                onRecordUpdate(completed)
+                Result.success(completed)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            runCatching { tempFile?.delete() }
+        }
+    }
+
     suspend fun sendFile(
         context: Context,
         uri: Uri,
