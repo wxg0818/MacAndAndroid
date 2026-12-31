@@ -117,6 +117,17 @@ struct ReceivedNotificationItem: Identifiable, Equatable {
         return appName == "短信" || lower.contains("sms") || lower.contains("message")
     }
 
+    var detectedVerificationCode: String? {
+        let pattern = #"(?<!\d)(\d{4,8})(?!\d)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: range),
+              let codeRange = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[codeRange])
+    }
+
     var displayTitle: String {
         if let app = appName, !app.isEmpty, let title, !title.isEmpty {
             return "【\(app)】\(title)"
@@ -283,15 +294,7 @@ final class AppState: ObservableObject {
     /// 这个状态专门由握手协议设置，不依赖"用户发过一条测试消息"这个前提条件。
     @Published var handshakedPhoneName: String? = nil
     @Published var handshakedPhoneFilePort: Int? = nil
-    @Published var selectedTab: SidebarTab = .home {
-        didSet {
-            if selectedTab == .messages {
-                markSmsAsRead()
-            } else if selectedTab == .notifications {
-                markAllNotificationsAsRead()
-            }
-        }
-    }
+    @Published var selectedTab: SidebarTab = .home
     @Published var settingsSubTab: SettingsSubTab = .general
     @Published var activeNotificationDetail: ReceivedNotificationItem? = nil
     @Published var toastBanner: ReceivedNotificationItem? = nil
@@ -389,18 +392,46 @@ final class AppState: ObservableObject {
 
         guard self.connectionStatus == .connected else { return }
 
+        // 蓝牙模式使用全双工 RFCOMM 持久长连接：
+        // 手机息屏后 CPU 休眠会导致定时心跳间隔超过 75s，但底层 RFCOMM 通道仍保持打开（通知/来电可随时到达）。
+        // 真正断开时会由 rfcommChannelClosed 回调 setBluetoothState(connected: false) 立即置为离线，
+        // 因此只要 RFCOMM 物理通道依然打开，不因息屏心跳延迟误判“假离线”。
+        if self.preferredTransportMode == .bluetoothOnly,
+           self.bluetoothConnected,
+           BluetoothRfcommServer.shared.isConnected {
+            return
+        }
+
         if let lastHb = self.lastHeartbeatAt {
             if current.timeIntervalSince(lastHb) > heartbeatOfflineThreshold {
-                self.connectionStatus = .offline
-                self.clearActiveCallDueToTimeoutOrOffline(reason: "设备离线")
-                AppLog.shared.append("设备已离线（超过 \(Int(heartbeatOfflineThreshold)) 秒未收到心跳）：\(self.lastConnectedDevice ?? "未知设备")")
+                self.markDeviceOffline(
+                    reason: "设备离线",
+                    logMessage: "设备已离线（超过 \(Int(heartbeatOfflineThreshold)) 秒未收到心跳）：\(self.lastConnectedDevice ?? "未知设备")"
+                )
             }
         } else if let lastSeen = self.lastSeenAt {
             if current.timeIntervalSince(lastSeen) > legacyIdleOfflineThreshold {
-                self.connectionStatus = .offline
-                self.clearActiveCallDueToTimeoutOrOffline(reason: "设备离线")
-                AppLog.shared.append("设备长时间未活跃（超过 \(Int(legacyIdleOfflineThreshold / 60)) 分钟），已切换为离线状态")
+                self.markDeviceOffline(
+                    reason: "设备离线",
+                    logMessage: "设备长时间未活跃（超过 \(Int(legacyIdleOfflineThreshold / 60)) 分钟），已切换为离线状态"
+                )
             }
+        }
+    }
+
+    /// 统一离线收口：切为 .offline，清空强时效遥测字段（保留 lastSeenAt/lastHeartbeatAt 等历史记录），
+    /// 并清理进行中的来电状态与记录日志。
+    private func markDeviceOffline(reason: String, logMessage: String? = nil) {
+        self.connectionStatus = .offline
+        self.batteryLevel = nil
+        self.isCharging = nil
+        self.bluetoothEnabled = nil
+        self.rttMs = nil
+        self.packetLossRate = nil
+        self.phoneNotificationListenerBound = nil
+        self.clearActiveCallDueToTimeoutOrOffline(reason: reason)
+        if let logMessage {
+            AppLog.shared.append(logMessage)
         }
     }
 
@@ -412,8 +443,17 @@ final class AppState: ObservableObject {
         notifications.reduce(0) { $0 + (($1.isSms && !$1.isRead) ? 1 : 0) }
     }
 
+    /// 仅统计非短信的未读通知，避免同一条未读短信同时在「短信」和「通知」两个入口重复计入红点。
     var unreadNotificationCount: Int {
-        notifications.reduce(0) { $0 + (!$1.isRead ? 1 : 0) }
+        notifications.reduce(0) { $0 + ((!$1.isSms && !$1.isRead) ? 1 : 0) }
+    }
+
+    var hasAnyUnreadNotification: Bool {
+        notifications.contains { !$0.isRead }
+    }
+
+    var inProgressFileTransferCount: Int {
+        fileTransfers.reduce(0) { $0 + ($1.status == .inProgress ? 1 : 0) }
     }
 
     func markSmsAsRead() {
@@ -547,7 +587,10 @@ final class AppState: ObservableObject {
                 self.lastPeerBluetoothAddress = peerAddress
             }
             if !connected && self.reportedTransport == .bluetooth && self.connectionStatus == .connected {
-                self.connectionStatus = .offline
+                self.markDeviceOffline(
+                    reason: "蓝牙连接已断开",
+                    logMessage: "蓝牙 RFCOMM 已断开，设备已离线"
+                )
             }
         }
     }

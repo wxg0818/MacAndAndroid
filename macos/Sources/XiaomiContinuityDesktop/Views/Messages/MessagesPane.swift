@@ -11,14 +11,27 @@ struct MessagesPane: View {
                         Text("短信")
                             .font(.title2.bold())
                             .foregroundStyle(DesignTokens.textPrimary)
-                        StatusBadge(text: "接收已可用", color: DesignTokens.success)
+                        if state.unreadSmsCount > 0 {
+                            StatusBadge(text: "\(state.unreadSmsCount) 条未读", color: DesignTokens.primary)
+                        } else {
+                            StatusBadge(text: "接收已可用", color: DesignTokens.success)
+                        }
                         PlannedTag(text: "发送规划中")
                     }
-                    Text("实时接收手机转发的短信与验证码，点击可查看全文并一键复制验证码")
+                    Text("实时接收手机转发的短信与验证码，点击短信或「复制验证码」即自动标为已读")
                         .font(.callout)
                         .foregroundStyle(DesignTokens.textSecondary)
                 }
                 Spacer()
+                if !state.smsNotifications.isEmpty {
+                    Button {
+                        state.markSmsAsRead()
+                    } label: {
+                        Label("全部已读", systemImage: "checkmark.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(state.unreadSmsCount == 0)
+                }
             }
 
             if state.smsNotifications.isEmpty {
@@ -64,8 +77,5 @@ struct MessagesPane: View {
             }
         }
         .padding(DesignTokens.pagePadding)
-        .onAppear {
-            state.markSmsAsRead()
-        }
     }
 }

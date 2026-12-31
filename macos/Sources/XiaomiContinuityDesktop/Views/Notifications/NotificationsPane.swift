@@ -17,8 +17,18 @@ struct NotificationsPane: View {
                 }
                 Spacer()
                 if !state.notifications.isEmpty {
-                    Button("清空列表") {
-                        state.clearNotifications()
+                    HStack(spacing: 8) {
+                        Button {
+                            state.markAllNotificationsAsRead()
+                        } label: {
+                            Label("全部已读", systemImage: "checkmark.circle")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!state.hasAnyUnreadNotification)
+
+                        Button("清空列表") {
+                            state.clearNotifications()
+                        }
                     }
                 }
             }
@@ -103,52 +113,85 @@ struct NotificationsPane: View {
             }
         }
         .padding(DesignTokens.pagePadding)
-        .onAppear {
-            state.markAllNotificationsAsRead()
-        }
     }
 }
 
 struct NotificationRowCard: View {
     let item: ReceivedNotificationItem
+    @State private var copiedOtpHint = false
 
     var body: some View {
-        Button {
-            AppState.shared.openNotificationDetail(item)
-        } label: {
-            GlassCard(padding: 14) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        if !item.isRead {
-                            Circle()
-                                .fill(DesignTokens.primary)
-                                .frame(width: 6, height: 6)
+        GlassCard(padding: 14, tint: item.isRead ? nil : DesignTokens.primary) {
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    AppState.shared.openNotificationDetail(item)
+                } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            if !item.isRead {
+                                Circle()
+                                    .fill(DesignTokens.primary)
+                                    .frame(width: 7, height: 7)
+                            }
+                            Label(
+                                item.displayTitle,
+                                systemImage: item.isSms ? "message.fill" : (item.appName != nil ? "bell.badge" : "iphone")
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(item.isRead ? DesignTokens.textSecondary : DesignTokens.primary)
+                            .lineLimit(1)
+                            Spacer()
+                            Text(item.receivedAt.formatted(date: .omitted, time: .standard))
+                                .font(.caption2)
+                                .foregroundStyle(DesignTokens.textSecondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2)
+                                .foregroundStyle(DesignTokens.textSecondary.opacity(0.7))
                         }
-                        Label(
-                            item.displayTitle,
-                            systemImage: item.isSms ? "message.fill" : (item.appName != nil ? "bell.badge" : "iphone")
-                        )
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(DesignTokens.primary)
-                        .lineLimit(1)
-                        Spacer()
-                        Text(item.receivedAt.formatted(date: .omitted, time: .standard))
-                            .font(.caption2)
-                            .foregroundStyle(DesignTokens.textSecondary)
-                        Image(systemName: "chevron.right")
-                            .font(.caption2)
-                            .foregroundStyle(DesignTokens.textSecondary.opacity(0.7))
+                        Text(item.text)
+                            .font(item.isRead ? .body : .body.weight(.medium))
+                            .foregroundStyle(item.isRead ? DesignTokens.textSecondary : DesignTokens.textPrimary)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
                     }
-                    Text(item.text)
-                        .font(.body)
-                        .foregroundStyle(DesignTokens.textPrimary)
-                        .lineLimit(3)
-                        .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .buttonStyle(.plain)
+
+                if item.isSms, let code = item.detectedVerificationCode {
+                    HStack(spacing: 8) {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(code, forType: .string)
+                            AppState.shared.markNotificationAsRead(item.id)
+                            copiedOtpHint = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                                copiedOtpHint = false
+                            }
+                        } label: {
+                            Label(
+                                copiedOtpHint ? "已复制验证码 \(code)" : "复制验证码 \(code)",
+                                systemImage: copiedOtpHint ? "checkmark" : "key.fill"
+                            )
+                            .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(copiedOtpHint ? DesignTokens.success : DesignTokens.primary)
+
+                        Spacer()
+
+                        if !item.isRead {
+                            Text("未读")
+                                .font(.caption2)
+                                .foregroundStyle(DesignTokens.primary)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
             }
         }
-        .buttonStyle(.plain)
     }
 }
 
@@ -212,14 +255,7 @@ struct NotificationDetailSheet: View {
     @State private var copiedHint: String? = nil
 
     private var detectedVerificationCode: String? {
-        let pattern = #"(?<!\d)(\d{4,8})(?!\d)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let range = NSRange(item.text.startIndex..<item.text.endIndex, in: item.text)
-        guard let match = regex.firstMatch(in: item.text, options: [], range: range),
-              let codeRange = Range(match.range(at: 1), in: item.text) else {
-            return nil
-        }
-        return String(item.text[codeRange])
+        item.detectedVerificationCode
     }
 
     var body: some View {

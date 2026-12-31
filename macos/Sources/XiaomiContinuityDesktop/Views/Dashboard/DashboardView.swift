@@ -158,14 +158,27 @@ private struct DeviceOverviewCard: View {
                             .lineLimit(1)
 
                         HStack(spacing: 5) {
-                            Image(systemName: BatteryVisuals.iconName(level: state.batteryLevel, isCharging: state.isCharging))
+                            let displayLevel = state.isDeviceConnected ? state.batteryLevel : nil
+                            let displayCharging = state.isDeviceConnected ? state.isCharging : nil
+                            let batteryText: String = {
+                                switch state.connectionStatus {
+                                case .connected:
+                                    if let level = state.batteryLevel {
+                                        return state.isCharging == true ? "\(level)% 充电中" : "\(level)%"
+                                    }
+                                    return "电量获取中"
+                                case .offline:
+                                    return "电量未知"
+                                case .unpaired:
+                                    return "待连接"
+                                }
+                            }()
+                            Image(systemName: BatteryVisuals.iconName(level: displayLevel, isCharging: displayCharging))
                                 .font(.system(size: 13))
-                                .foregroundStyle(BatteryVisuals.tintColor(level: state.batteryLevel, isCharging: state.isCharging))
-                            Text(state.batteryLevel.map { level in
-                                state.isCharging == true ? "\(level)% 充电中" : "\(level)%"
-                            } ?? "电量待接入")
+                                .foregroundStyle(BatteryVisuals.tintColor(level: displayLevel, isCharging: displayCharging))
+                            Text(batteryText)
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(state.batteryLevel != nil ? DesignTokens.textPrimary : DesignTokens.textSecondary)
+                                .foregroundStyle(displayLevel != nil ? DesignTokens.textPrimary : DesignTokens.textSecondary)
                         }
 
                         Divider()

@@ -56,7 +56,7 @@ struct DevicesPane: View {
 
                             if let lastSeen = state.lastSeenAt {
                                 let ipPart = state.lastPeerHost.map { "IP \($0) · " } ?? ""
-                                let batteryPart = state.batteryLevel.map { " · 电量 \($0)%" } ?? ""
+                                let batteryPart = state.isDeviceConnected ? (state.batteryLevel.map { " · 电量 \($0)%" } ?? "") : ""
                                 Text("\(ipPart)\(state.connectionTransport.rawValue)\(batteryPart) · 最近活跃 \(TimeFormatters.relativeString(from: lastSeen, now: state.now))")
                                     .font(.caption)
                                     .foregroundStyle(DesignTokens.textSecondary)

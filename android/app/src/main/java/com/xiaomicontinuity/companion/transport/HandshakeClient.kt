@@ -35,7 +35,19 @@ class HandshakeClient {
     ): HandshakeResult = withContext(Dispatchers.IO) {
         try {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress(targetAddress, port), connectTimeoutMillis)
+                try {
+                    socket.connect(InetSocketAddress(targetAddress, port), connectTimeoutMillis)
+                } catch (_: java.net.SocketTimeoutException) {
+                    val host = targetAddress.hostAddress ?: targetAddress.hostName
+                    return@withContext HandshakeResult.Failure(
+                        "连接 Mac 超时（$host:$port），请检查是否在同一 Wi-Fi / Tailscale，或确认 Mac 端处于「局域网 Wi-Fi」模式"
+                    )
+                } catch (_: java.net.ConnectException) {
+                    val host = targetAddress.hostAddress ?: targetAddress.hostName
+                    return@withContext HandshakeResult.Failure(
+                        "无法连接 Mac（$host:$port），请确认 Mac 端已打开 MacToAndroid 并处于「局域网 Wi-Fi」模式"
+                    )
+                }
                 socket.soTimeout = readTimeoutMillis
 
                 val request = Protocol.HandshakeRequest(
@@ -51,7 +63,13 @@ class HandshakeClient {
                     writer.flush()
 
                     val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
-                    val line = reader.readLine()
+                    val line = try {
+                        reader.readLine()
+                    } catch (_: java.net.SocketTimeoutException) {
+                        return@withContext HandshakeResult.Failure(
+                            "等待 Mac 端确认超时，请确认 Mac 端已打开并点击「信任并允许」"
+                        )
+                    }
                     if (line.isNullOrBlank()) {
                         return@withContext HandshakeResult.Failure("Mac 未回应握手请求")
                     }
@@ -66,8 +84,6 @@ class HandshakeClient {
                     }
                 }
             }
-        } catch (_: java.net.SocketTimeoutException) {
-            HandshakeResult.Failure("等待 Mac 端确认超时，请确认 Mac 端已打开并点击「信任并允许」")
         } catch (error: Exception) {
             HandshakeResult.Failure("握手失败：${error.message}")
         }

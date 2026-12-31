@@ -204,6 +204,13 @@ final class BluetoothRfcommServer: NSObject, IOBluetoothRFCOMMChannelDelegate {
         }
     }
 
+    /// 固定使用高通道 21（避开系统 Bluetooth-Incoming-Port 低通道）。
+    /// 注意：实测新版 macOS bluetoothd 上 serviceRecord.remove() 会返回 status=0x19E 导致旧 SDP 记录残留；
+    /// 若每次重启轮换不同通道号，bluetoothd 会累积多个指向不同通道的同名 UUID 僵尸 SDP 记录，
+    /// 造成手机 SDP 查到旧通道而 Mac 监听在新通道的端口错配（No sessions found）。
+    /// 固定使用 Channel 21 可确保每次重启监听通道与 SDP 记录 100% 一致。
+    private let fixedRfcommChannel: Int = 21
+
     private func publishSdpService() {
         teardownSdpAndChannel()
 
@@ -217,12 +224,12 @@ final class BluetoothRfcommServer: NSObject, IOBluetoothRFCOMMChannelDelegate {
         let l2capUuid = IOBluetoothSDPUUID(uuid16: BluetoothSDPUUID16(0x0100))!
         let rfcommUuid = IOBluetoothSDPUUID(uuid16: BluetoothSDPUUID16(0x0003))!
 
-        // 使用高通道号 20（避开 macOS 系统自带 Bluetooth-Incoming-Port 占用的低通道号 3），
-        // 并使用规范的 1 字节 UnsignedInt SDP DataElement，防止被 Server.SerialPort 劫持。
+        // 固定使用高通道 21，并使用规范的 1 字节 UnsignedInt SDP DataElement，防止被 Server.SerialPort 劫持。
+        let requestedChannel = fixedRfcommChannel
         let channelElement: [String: Any] = [
             "DataElementType": 1,
             "DataElementSize": 1,
-            "DataElementValue": 20
+            "DataElementValue": requestedChannel
         ]
         let sdpDict: [String: Any] = [
             "0001 - ServiceClassIDList": [customUuid],
@@ -250,7 +257,9 @@ final class BluetoothRfcommServer: NSObject, IOBluetoothRFCOMMChannelDelegate {
             return
         }
 
-        // 必须传入 withChannelID + direction: Incoming，macOS bluetoothd 才会在 Channel 20 上真正开启监听接收连接
+        // 注意：同一通道绝不能连续做「probe register -> unregister -> 再次 register」，
+        // 实测 bluetoothd 的异步 XPC unregister 会连同同通道刚建立的正式监听会话一并销毁（导致 No sessions found）。
+        // 保持单次干净注册（与 10:04 Channel 21 成功建连路径完全一致）。
         guard let notification = IOBluetoothRFCOMMChannel.register(
             forChannelOpenNotifications: self,
             selector: #selector(newRFCOMMChannelOpened(_:channel:)),
@@ -272,12 +281,13 @@ final class BluetoothRfcommServer: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 
     private func teardownSdpAndChannel() {
+        // 先下架 SDP 服务记录，再注销 RFCOMM 监听，消除「SDP 仍对外可见但监听已撤」的竞态窗口。
+        sdpServiceRecord?.remove()
+        sdpServiceRecord = nil
+
         incomingNotification?.unregister()
         incomingNotification = nil
         publishedChannelID = 0
-
-        sdpServiceRecord?.remove()
-        sdpServiceRecord = nil
 
         writeQueue.removeAll()
         isWritingChunk = false

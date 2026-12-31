@@ -16,6 +16,7 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import com.xiaomicontinuity.companion.protocol.Protocol
 import com.xiaomicontinuity.companion.util.AppLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,7 +35,9 @@ import org.json.JSONObject
 import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 
 data class BluetoothCandidateDevice(
     val address: String,
@@ -60,9 +63,10 @@ data class BluetoothConnectStage(
  */
 object BluetoothRfcommClient {
 
-    /** socket.connect() 的协程超时保护（毫秒），避免系统阻塞调用长时间卡死。 */
-    private const val SOCKET_CONNECT_TIMEOUT_MS = 12_000L
-    private const val FALLBACK_CONNECT_TIMEOUT_MS = 8_000L
+    /** socket.connect() 的并发关闭超时保护（毫秒），超时后直接并发 close() 打断阻塞调用。 */
+    private const val SOCKET_CONNECT_TIMEOUT_MS = 6_000L
+    private const val FALLBACK_CONNECT_TIMEOUT_MS = 6_000L
+    private const val INSECURE_CONNECT_TIMEOUT_MS = 5_000L
     const val MAX_BT_FILE_BYTES = 20L * 1024 * 1024
     private const val BT_FILE_CHUNK_BYTES = 64 * 1024
 
@@ -91,16 +95,31 @@ object BluetoothRfcommClient {
     ): T {
         if (cancelReconnect) {
             manualDisconnected = false
+            connectCancelRequested = false
             reconnectJob?.cancel()
             reconnectJob = null
         }
         return connectMutex.withLock {
-            block()
+            val currentJob = coroutineContext[Job]
+            activeConnectJob = currentJob
+            try {
+                block()
+            } finally {
+                if (activeConnectJob === currentJob) {
+                    activeConnectJob = null
+                }
+            }
         }
     }
 
     @Volatile
     private var activeSocket: BluetoothSocket? = null
+    @Volatile
+    private var pendingConnectSocket: BluetoothSocket? = null
+    @Volatile
+    private var activeConnectJob: Job? = null
+    @Volatile
+    private var connectCancelRequested: Boolean = false
     @Volatile
     private var activeOutput: OutputStream? = null
     @Volatile
@@ -141,6 +160,57 @@ object BluetoothRfcommClient {
 
     private val _connectStage = MutableStateFlow(BluetoothConnectStage())
     val connectStage: StateFlow<BluetoothConnectStage> = _connectStage.asStateFlow()
+
+    private val _lastConnectFeedback = MutableStateFlow<String?>(null)
+    val lastConnectFeedback: StateFlow<String?> = _lastConnectFeedback.asStateFlow()
+
+    private val _activePairingCode = MutableStateFlow<String?>(null)
+    val activePairingCode: StateFlow<String?> = _activePairingCode.asStateFlow()
+
+    /**
+     * 在全局常驻协程（非 Compose UI Scope）中启动用户蓝牙直连，避免界面重组、列表切换或锁屏
+     * 导致 rememberCoroutineScope 被自动 cancel 而中途打断 socket.connect()。
+     */
+    fun startUserConnect(
+        context: Context,
+        dev: BluetoothCandidateDevice,
+        pairingCode: String
+    ) {
+        val appCtx = context.applicationContext
+        _activePairingCode.value = pairingCode
+        _lastConnectFeedback.value = null
+        updateConnectStage(
+            active = true,
+            progress = 0.16f,
+            label = if (dev.isBonded) "正在准备蓝牙直连…" else "发起系统蓝牙配对，请在双端点击「配对」…",
+            targetName = dev.name
+        )
+        scope.launch {
+            val res = TransportRouter.handshakeViaBluetooth(
+                context = appCtx,
+                macAddress = dev.address,
+                macLabel = dev.name,
+                pairingCode = pairingCode
+            )
+            _activePairingCode.value = null
+            if (res.isSuccess) {
+                val macName = res.getOrNull()?.macName ?: dev.name
+                _lastConnectFeedback.value = "蓝牙已连接至 $macName（通知/来电/剪贴板实时同步中）"
+                HeartbeatManager.start(appCtx)
+                HeartbeatManager.triggerNow()
+                ClipboardSyncHelper.readCurrentClipboardText(appCtx)?.let { clipText ->
+                    ClipboardSyncHelper.pushTextToMac(appCtx, clipText, force = false)
+                }
+            } else {
+                val err = res.exceptionOrNull()
+                _lastConnectFeedback.value = if (err is CancellationException) {
+                    "已取消蓝牙连接"
+                } else {
+                    "蓝牙连接失败：${err?.message ?: "请确认 Mac 端已开启 MacToAndroid"}"
+                }
+            }
+        }
+    }
 
     fun updateConnectStage(active: Boolean, progress: Float = 0f, label: String = "", targetName: String = "") {
         _connectStage.value = BluetoothConnectStage(
@@ -463,7 +533,7 @@ object BluetoothRfcommClient {
 
             val device = adapter.getRemoteDevice(macAddress)
             val uuid = UUID.fromString(Protocol.BLUETOOTH_SERVICE_UUID)
-            updateConnectStage(active = true, progress = 0.50f, label = "正在建立蓝牙 RFCOMM 通道…", targetName = macLabel)
+            updateConnectStage(active = true, progress = 0.40f, label = "正在建立蓝牙 RFCOMM 通道（SDP）…", targetName = macLabel)
 
             val (socket, connectCostMs, strategyLabel) = connectWithFallback(
                 appCtx = appCtx,
@@ -509,18 +579,22 @@ object BluetoothRfcommClient {
         if (attempt1.isSuccess) return attempt1.getOrThrow()
 
         val firstErr = attempt1.exceptionOrNull()
+        if (firstErr is CancellationException || connectCancelRequested) {
+            throw firstErr ?: CancellationException("已取消蓝牙连接")
+        }
         val firstMsg = firstErr?.message.orEmpty()
         val isSdpOrClosedError = firstMsg.contains("read failed", ignoreCase = true) ||
             firstMsg.contains("closed", ignoreCase = true) ||
             firstMsg.contains("timeout", ignoreCase = true) ||
+            firstMsg.contains("超时") ||
             firstMsg.contains("refused", ignoreCase = true) ||
             firstMsg.contains("discovery", ignoreCase = true)
 
         if (isSdpOrClosedError) {
-            // 策略 2：Mac 重启后 Android 常缓存旧 SDP 记录，主动刷新 SDP 并短等后重试
-            appendDiag(appCtx, "2/5 首次建连失败，触发 fetchUuidsWithSdp() 刷新 SDP 缓存后重试…")
-            runCatching { device.fetchUuidsWithSdp() }
-            delay(800L)
+            // 策略 2：Mac 重启或轮换通道后 Android 常缓存旧 SDP 记录，主动触发 fetchUuidsWithSdp() 并等待 ACTION_UUID 广播完成刷新
+            updateConnectStage(active = true, progress = 0.50f, label = "正在刷新 Mac 蓝牙服务端口并重试…", targetName = macLabel)
+            appendDiag(appCtx, "2/5 首次建连失败，触发 fetchUuidsWithSdp() 并等待 ACTION_UUID 刷新最新通道…")
+            awaitSdpRefresh(appCtx, device, uuid, timeoutMs = 3_500L)
 
             val attempt2 = tryConnectOnce(
                 appCtx = appCtx,
@@ -530,38 +604,72 @@ object BluetoothRfcommClient {
                 timeoutMs = FALLBACK_CONNECT_TIMEOUT_MS
             ) { device.createRfcommSocketToServiceRecord(uuid) }
             if (attempt2.isSuccess) return attempt2.getOrThrow()
+            if (attempt2.exceptionOrNull() is CancellationException || connectCancelRequested) {
+                throw attempt2.exceptionOrNull() ?: CancellationException("已取消蓝牙连接")
+            }
 
-            // 策略 3：Insecure RFCOMM（规避部分机型加密协商异常）
+            // 策略 3：Insecure RFCOMM（规避部分机型加密协商异常；仍通过 SDP 动态解析通道，避免盲连固定通道污染 macOS bluetoothd）
+            updateConnectStage(active = true, progress = 0.60f, label = "正在尝试兼容蓝牙通道…", targetName = macLabel)
             val attempt3 = tryConnectOnce(
                 appCtx = appCtx,
                 label = "Insecure-SDP",
                 macAddress = macAddress,
                 macLabel = macLabel,
-                timeoutMs = FALLBACK_CONNECT_TIMEOUT_MS
+                timeoutMs = INSECURE_CONNECT_TIMEOUT_MS
             ) { device.createInsecureRfcommSocketToServiceRecord(uuid) }
             if (attempt3.isSuccess) return attempt3.getOrThrow()
-
-            // 策略 4：最后兜底直连 Mac 端固定发布的 RFCOMM Channel 20，绕过过期的 SDP 缓存
-            val ch20StartMs = System.currentTimeMillis()
-            val attempt4 = tryConnectOnce(
-                appCtx = appCtx,
-                label = "Direct-Ch${Protocol.BLUETOOTH_RFCOMM_CHANNEL}",
-                macAddress = macAddress,
-                macLabel = macLabel,
-                timeoutMs = FALLBACK_CONNECT_TIMEOUT_MS
-            ) {
-                val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-                method.invoke(device, Protocol.BLUETOOTH_RFCOMM_CHANNEL) as BluetoothSocket
+            if (attempt3.exceptionOrNull() is CancellationException || connectCancelRequested) {
+                throw attempt3.exceptionOrNull() ?: CancellationException("已取消蓝牙连接")
             }
-            if (attempt4.isSuccess) return attempt4.getOrThrow()
 
-            val ch20CostMs = System.currentTimeMillis() - ch20StartMs
-            if (ch20CostMs < 200L) {
-                throw IllegalStateException("Mac 端蓝牙服务未监听，请确认 Mac 端已打开 MacToAndroid 并切换为「蓝牙直连」模式")
-            }
+            throw IllegalStateException("蓝牙建连失败：请确认 Mac 端已打开 MacToAndroid 并处于「蓝牙直连」模式；若仍连不上，请在手机与 Mac 蓝牙设置中双端「忽略此设备」后重新配对")
         }
 
         throw firstErr ?: IllegalStateException("蓝牙 Socket 连接失败")
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun awaitSdpRefresh(
+        appCtx: Context,
+        device: BluetoothDevice,
+        targetUuid: UUID,
+        timeoutMs: Long = 3_500L
+    ) {
+        val deferred = CompletableDeferred<Boolean>()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action != BluetoothDevice.ACTION_UUID) return
+                val changedDev = extractBluetoothDevice(intent) ?: return
+                if (!changedDev.address.equals(device.address, ignoreCase = true)) return
+                val uuids = runCatching { changedDev.uuids?.map { it.uuid }.orEmpty() }.getOrDefault(emptyList())
+                deferred.complete(uuids.any { it == targetUuid })
+            }
+        }
+        ContextCompat.registerReceiver(
+            appCtx,
+            receiver,
+            IntentFilter(BluetoothDevice.ACTION_UUID),
+            ContextCompat.RECEIVER_EXPORTED
+        )
+        try {
+            val started = runCatching { device.fetchUuidsWithSdp() }.getOrDefault(false)
+            if (!started) {
+                delay(800L)
+                return
+            }
+            val matched = withTimeoutOrNull(timeoutMs) { deferred.await() }
+            appendDiag(
+                appCtx,
+                "2/5 SDP 端口刷新结果：" + when (matched) {
+                    true -> "已同步 Mac 最新蓝牙通道"
+                    false -> "已收到远端服务列表，继续重试"
+                    null -> "等待 ACTION_UUID 超时（${timeoutMs}ms），继续重试"
+                }
+            )
+            delay(250L)
+        } finally {
+            runCatching { appCtx.unregisterReceiver(receiver) }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -573,29 +681,68 @@ object BluetoothRfcommClient {
         timeoutMs: Long,
         socketFactory: () -> BluetoothSocket
     ): Result<Triple<BluetoothSocket, Long, String>> {
+        if (connectCancelRequested) {
+            return Result.failure(CancellationException("已取消蓝牙连接"))
+        }
         val socket = runCatching { socketFactory() }.getOrElse { err ->
             appendDiag(appCtx, "2/5 [$label] 创建 Socket 失败：${err.message ?: err.javaClass.simpleName}")
             return Result.failure(err)
         }
 
-        appendDiag(appCtx, "2/5 开始 socket.connect() [$label] -> $macLabel ($macAddress)")
+        pendingConnectSocket = socket
+        appendDiag(appCtx, "2/5 开始 socket.connect() [$label] -> $macLabel ($macAddress)（超时 ${timeoutMs}ms）")
         val connectStartMs = System.currentTimeMillis()
-        // socket.connect() 是阻塞式系统调用，用协程超时包一层，超时后主动 close() 打断阻塞并清理。
-        val connected = withTimeoutOrNull(timeoutMs) {
-            withContext(Dispatchers.IO) {
-                runCatching { socket.connect() }
+        val resultDeferred = CompletableDeferred<Result<Unit>>()
+        val timedOut = AtomicBoolean(false)
+
+        // socket.connect() 是不可中断阻塞式系统调用，必须在非结构化 IO 任务中运行，
+        // 否则 withTimeoutOrNull / withContext 会死等阻塞返回，导致外部 socket.close() 永远执行不到。
+        scope.launch(Dispatchers.IO) {
+            val res = runCatching { socket.connect() }
+            if (!resultDeferred.complete(res)) {
+                runCatching { socket.close() }
             }
         }
+
+        // 独立 watchdog：超时瞬间并发调用 socket.close() 强行打断底层阻塞，并立即唤醒等待协程。
+        val watchdog = scope.launch {
+            delay(timeoutMs)
+            if (timedOut.compareAndSet(false, true) && !resultDeferred.isCompleted) {
+                runCatching { socket.close() }
+                resultDeferred.complete(
+                    Result.failure(IllegalStateException("蓝牙 Socket 连接超时，请确认 Mac 端蓝牙服务已就绪"))
+                )
+            }
+        }
+
+        val connectOutcome = try {
+            resultDeferred.await()
+        } catch (ce: CancellationException) {
+            runCatching { socket.close() }
+            appendDiag(appCtx, "2/5 socket.connect() [$label] 已取消")
+            throw ce
+        } finally {
+            watchdog.cancel()
+            if (pendingConnectSocket === socket) {
+                pendingConnectSocket = null
+            }
+        }
+
         val connectCostMs = System.currentTimeMillis() - connectStartMs
         return when {
-            connected == null -> {
-                appendDiag(appCtx, "2/5 socket.connect() [$label] 超时（${connectCostMs}ms）")
+            timedOut.get() -> {
+                appendDiag(appCtx, "2/5 socket.connect() [$label] 超时（${connectCostMs}ms），已强制关闭打断")
                 AppLogger.log(appCtx, "BtClient", "蓝牙 Socket 连接超时 [$label]（${timeoutMs}ms）：$macLabel ($macAddress)")
                 runCatching { socket.close() }
                 Result.failure(IllegalStateException("蓝牙 Socket 连接超时，请确认 Mac 端蓝牙服务已就绪"))
             }
-            connected.isFailure -> {
-                val err = connected.exceptionOrNull() ?: IllegalStateException("蓝牙 Socket 连接失败")
+            connectCancelRequested -> {
+                appendDiag(appCtx, "2/5 socket.connect() [$label] 已手动取消（${connectCostMs}ms）")
+                runCatching { socket.close() }
+                Result.failure(CancellationException("已取消蓝牙连接"))
+            }
+            connectOutcome.isFailure -> {
+                val err = connectOutcome.exceptionOrNull() ?: IllegalStateException("蓝牙 Socket 连接失败")
                 appendDiag(appCtx, "2/5 socket.connect() [$label] 失败（${connectCostMs}ms）：${err.message ?: "unknown"}")
                 runCatching { socket.close() }
                 Result.failure(err)
@@ -645,11 +792,31 @@ object BluetoothRfcommClient {
         markHandshakeFailed(appCtx, reason, expectedSessionId)
     }
 
-    fun disconnect(context: Context) {
-        manualDisconnected = true
+    /**
+     * 立即中止正在进行中的蓝牙建连/配对/握手，并发关闭阻塞中的 Socket 并复位进度条。
+     */
+    fun cancelConnect(context: Context, reason: String = "用户取消蓝牙连接") {
+        val appCtx = context.applicationContext
+        val hasActiveAttempt = pendingConnectSocket != null || activeConnectJob?.isActive == true || _connectStage.value.active
+        connectCancelRequested = true
         reconnectJob?.cancel()
         reconnectJob = null
-        closeCurrentSocket(context.applicationContext, notifyDisconnect = true)
+        val pending = pendingConnectSocket
+        pendingConnectSocket = null
+        runCatching { pending?.close() }
+        activeConnectJob?.cancel(CancellationException(reason))
+        _activePairingCode.value = null
+        resetConnectStage()
+        if (hasActiveAttempt) {
+            appendDiag(appCtx, "已中止蓝牙连接：$reason")
+        }
+    }
+
+    fun disconnect(context: Context) {
+        val appCtx = context.applicationContext
+        manualDisconnected = true
+        cancelConnect(appCtx, reason = "手动断开或切换传输模式")
+        closeCurrentSocket(appCtx, notifyDisconnect = true)
     }
 
     fun sendJsonFireAndForget(json: String): Boolean {

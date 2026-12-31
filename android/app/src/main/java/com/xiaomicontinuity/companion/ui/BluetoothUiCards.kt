@@ -71,6 +71,7 @@ import com.xiaomicontinuity.companion.transport.TransportRouter
 import com.xiaomicontinuity.companion.ui.motion.LuminousFlowRing
 import com.xiaomicontinuity.companion.ui.theme.ContinuityCard
 import com.xiaomicontinuity.companion.ui.theme.ContinuityColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.random.Random
 
@@ -84,45 +85,16 @@ import kotlin.random.Random
 @Composable
 fun BluetoothPrimaryStageCard() {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val btConnected by BluetoothRfcommClient.isConnected.collectAsState()
     val btMacName by BluetoothRfcommClient.connectedMacName.collectAsState()
     val btMacAddr by BluetoothRfcommClient.connectedMacAddress.collectAsState()
     val connectStage by BluetoothRfcommClient.connectStage.collectAsState()
-
-    var activePairingCode by remember { mutableStateOf<String?>(null) }
-    var stageFeedback by remember { mutableStateOf<String?>(null) }
+    val activePairingCode by BluetoothRfcommClient.activePairingCode.collectAsState()
+    val stageFeedback by BluetoothRfcommClient.lastConnectFeedback.collectAsState()
 
     val startConnect: (BluetoothCandidateDevice) -> Unit = { dev ->
         val code = "%06d".format(Random.nextInt(100_000, 1_000_000))
-        activePairingCode = code
-        stageFeedback = null
-        BluetoothRfcommClient.updateConnectStage(
-            active = true,
-            progress = 0.16f,
-            label = if (dev.isBonded) "正在准备蓝牙直连…" else "发起系统蓝牙配对，请在双端点击「配对」…",
-            targetName = dev.name
-        )
-        scope.launch {
-            val res = TransportRouter.handshakeViaBluetooth(
-                context = context,
-                macAddress = dev.address,
-                macLabel = dev.name,
-                pairingCode = code
-            )
-            activePairingCode = null
-            if (res.isSuccess) {
-                val macName = res.getOrNull()?.macName ?: dev.name
-                stageFeedback = "蓝牙已连接至 $macName（通知/来电/剪贴板实时同步中）"
-                HeartbeatManager.start(context)
-                HeartbeatManager.triggerNow()
-                ClipboardSyncHelper.readCurrentClipboardText(context)?.let { clipText ->
-                    ClipboardSyncHelper.pushTextToMac(context, clipText, force = false)
-                }
-            } else {
-                stageFeedback = "蓝牙连接失败：${res.exceptionOrNull()?.message ?: "请确认 Mac 端已开启 MacToAndroid"}"
-            }
-        }
+        BluetoothRfcommClient.startUserConnect(context, dev, code)
     }
 
     val showUnifiedStage = connectStage.active || btConnected
@@ -226,6 +198,25 @@ fun BluetoothPrimaryStageCard() {
                         },
                         showCardFrame = false
                     )
+                    if (!btConnected && connectStage.active) {
+                        Surface(
+                            onClick = { BluetoothRfcommClient.cancelConnect(context, "用户手动取消蓝牙连接") },
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color.White.copy(alpha = 0.92f),
+                            border = BorderStroke(1.dp, ContinuityColors.CardBorder),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(12.dp)
+                        ) {
+                            Text(
+                                text = "取消连接",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ContinuityColors.TextSecondary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -540,34 +531,7 @@ private fun BluetoothDevicePickerBody(
                     onRequestConnect(dev)
                 } else {
                     val code = "%06d".format(Random.nextInt(100_000, 1_000_000))
-                    connectingAddress = dev.address
-                    activePairingCode = code
-                    feedback = if (dev.isBonded) {
-                        "正在通过蓝牙连接 ${dev.name}…"
-                    } else {
-                        "正在发起双端系统蓝牙配对，请在手机与 Mac 弹框中同时点击「配对」…"
-                    }
-                    scope.launch {
-                        val res = TransportRouter.handshakeViaBluetooth(
-                            context = context,
-                            macAddress = dev.address,
-                            macLabel = dev.name,
-                            pairingCode = code
-                        )
-                        connectingAddress = null
-                        activePairingCode = null
-                        if (res.isSuccess) {
-                            val macName = res.getOrNull()?.macName ?: dev.name
-                            feedback = "蓝牙已连接至 $macName（通知/来电/剪贴板实时同步中）"
-                            HeartbeatManager.start(context)
-                            HeartbeatManager.triggerNow()
-                            ClipboardSyncHelper.readCurrentClipboardText(context)?.let { clipText ->
-                                ClipboardSyncHelper.pushTextToMac(context, clipText, force = false)
-                            }
-                        } else {
-                            feedback = "蓝牙连接失败：${res.exceptionOrNull()?.message ?: "请确认 Mac 端已开启 MacToAndroid"}"
-                        }
-                    }
+                    BluetoothRfcommClient.startUserConnect(context, dev, code)
                 }
             }
 

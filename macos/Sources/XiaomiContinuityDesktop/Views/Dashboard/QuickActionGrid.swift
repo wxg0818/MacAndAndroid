@@ -14,8 +14,8 @@ struct QuickActionGrid: View {
                 icon: "phone.fill",
                 iconColor: DesignTokens.primary,
                 title: "来电管理",
-                subtitle: state.activeCall != nil ? "正在来电…" : "提醒 / 挂断",
-                badgeText: state.callHistory.isEmpty ? nil : "\(state.callHistory.count)",
+                subtitle: state.activeCall != nil ? "正在来电…" : (state.callHistory.isEmpty ? "提醒 / 挂断" : "共 \(state.callHistory.count) 条记录"),
+                badgeText: state.activeCall != nil ? "1" : nil,
                 isPlanned: false
             ) {
                 state.selectedTab = .phone
@@ -25,7 +25,7 @@ struct QuickActionGrid: View {
                 icon: "message.fill",
                 iconColor: Color(red: 0.14, green: 0.56, blue: 0.98),
                 title: "短信",
-                subtitle: state.unreadSmsCount > 0 ? "\(state.unreadSmsCount) 条未读短信" : (state.smsNotifications.isEmpty ? "查看（发送规划中）" : "共 \(state.smsNotifications.count) 条"),
+                subtitle: state.unreadSmsCount > 0 ? "\(state.unreadSmsCount) 条未读短信" : (state.smsNotifications.isEmpty ? "暂无短信" : "共 \(state.smsNotifications.count) 条"),
                 badgeText: state.unreadSmsCount > 0 ? (state.unreadSmsCount > 99 ? "99+" : "\(state.unreadSmsCount)") : nil,
                 isPlanned: false
             ) {
@@ -36,7 +36,7 @@ struct QuickActionGrid: View {
                 icon: "bell.fill",
                 iconColor: DesignTokens.warning,
                 title: "通知",
-                subtitle: state.unreadNotificationCount > 0 ? "\(state.unreadNotificationCount) 条未读" : "查看通知",
+                subtitle: state.unreadNotificationCount > 0 ? "\(state.unreadNotificationCount) 条未读" : (state.notifications.isEmpty ? "查看通知" : "共 \(state.notifications.count) 条"),
                 badgeText: state.unreadNotificationCount > 0 ? (state.unreadNotificationCount > 99 ? "99+" : "\(state.unreadNotificationCount)") : nil,
                 isPlanned: false
             ) {
@@ -47,8 +47,8 @@ struct QuickActionGrid: View {
                 icon: "doc.on.clipboard.fill",
                 iconColor: Color(red: 0.45, green: 0.36, blue: 0.92),
                 title: "剪贴板",
-                subtitle: state.clipboardAutoSyncEnabled ? "双向同步" : "自动推送已关",
-                badgeText: state.clipboardHistory.isEmpty ? nil : "\(state.clipboardHistory.count)",
+                subtitle: state.clipboardHistory.isEmpty ? (state.clipboardAutoSyncEnabled ? "双向同步" : "自动推送已关") : "\(state.clipboardHistory.count) 条记录",
+                badgeText: nil,
                 isPlanned: false
             ) {
                 state.selectedTab = .clipboard
@@ -58,8 +58,8 @@ struct QuickActionGrid: View {
                 icon: "folder.fill",
                 iconColor: DesignTokens.success,
                 title: "文件传输",
-                subtitle: "拖拽传输",
-                badgeText: state.fileTransfers.isEmpty ? nil : "\(state.fileTransfers.count)",
+                subtitle: state.inProgressFileTransferCount > 0 ? "正在传输…" : (state.fileTransfers.isEmpty ? "拖拽传输" : "共 \(state.fileTransfers.count) 个文件"),
+                badgeText: state.inProgressFileTransferCount > 0 ? "\(state.inProgressFileTransferCount)" : nil,
                 isPlanned: false
             ) {
                 state.selectedTab = .files
@@ -69,8 +69,8 @@ struct QuickActionGrid: View {
                 icon: "iphone",
                 iconColor: Color(red: 0.35, green: 0.44, blue: 0.58),
                 title: "设备管理",
-                subtitle: "状态 / 信任",
-                badgeText: state.trustedDevices.isEmpty ? nil : "\(state.trustedDevices.count)",
+                subtitle: state.pendingPairing != nil ? "有待确认配对" : (state.trustedDevices.isEmpty ? "状态 / 信任" : "\(state.trustedDevices.count) 台已信任"),
+                badgeText: state.pendingPairing != nil ? "1" : nil,
                 isPlanned: false
             ) {
                 state.selectedTab = .devices
@@ -132,7 +132,7 @@ private struct QuickActionTile: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(iconColor, in: Capsule())
+                        .background(DesignTokens.danger, in: Capsule())
                         .padding(8)
                 }
             }

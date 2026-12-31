@@ -3,6 +3,13 @@ import SwiftUI
 struct SidebarView: View {
     @ObservedObject var state: AppState
 
+    @State private var itemRects: [AnyHashable: CGRect] = [:]
+    @State private var stretchTrigger: Int = 0
+    @State private var stretchDistance: Int = 1
+    @State private var lastTabIndex: Int = 0
+
+    private let navCoordSpace = "SidebarFluidNavSpace"
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
@@ -15,7 +22,28 @@ struct SidebarView: View {
                         ) {
                             state.selectedTab = tab
                         }
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(
+                                    key: FluidDropletRectPreferenceKey.self,
+                                    value: [AnyHashable(tab.id): proxy.frame(in: .named(navCoordSpace))]
+                                )
+                            }
+                        )
                     }
+                }
+                .background(
+                    FluidDropletBackdrop(
+                        targetRect: itemRects[AnyHashable(state.selectedTab.id)],
+                        axis: .vertical,
+                        restingCornerRadius: DesignTokens.buttonRadius,
+                        stretchTrigger: stretchTrigger,
+                        stretchDistance: stretchDistance
+                    )
+                )
+                .coordinateSpace(name: navCoordSpace)
+                .onPreferenceChange(FluidDropletRectPreferenceKey.self) { rects in
+                    itemRects = rects
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 14)
@@ -29,14 +57,32 @@ struct SidebarView: View {
                 .padding(.bottom, 14)
         }
         .background(DesignTokens.sidebarSurface)
+        .onAppear {
+            lastTabIndex = SidebarTab.allCases.firstIndex(of: state.selectedTab) ?? 0
+        }
+        .onChange(of: state.selectedTab) { newTab in
+            let newIdx = SidebarTab.allCases.firstIndex(of: newTab) ?? 0
+            let dist = abs(newIdx - lastTabIndex)
+            if dist > 0 {
+                stretchDistance = dist
+                stretchTrigger &+= 1
+                lastTabIndex = newIdx
+            }
+        }
     }
 
     private func badgeCount(for tab: SidebarTab) -> Int {
         switch tab {
+        case .phone:
+            return state.activeCall != nil ? 1 : 0
         case .notifications:
             return state.unreadNotificationCount
         case .messages:
             return state.unreadSmsCount
+        case .files:
+            return state.inProgressFileTransferCount
+        case .devices:
+            return state.pendingPairing != nil ? 1 : 0
         default:
             return 0
         }
@@ -55,26 +101,23 @@ private struct SidebarNavRow: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: tab.systemImage)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
                     .frame(width: 20, alignment: .center)
-                    .foregroundStyle(isSelected ? Color.white : DesignTokens.textSecondary)
+                    .foregroundStyle(isSelected ? DesignTokens.primary : DesignTokens.textSecondary)
 
                 Text(tab.rawValue)
                     .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? Color.white : DesignTokens.textPrimary)
+                    .foregroundStyle(isSelected ? DesignTokens.primary : DesignTokens.textPrimary)
 
                 Spacer(minLength: 4)
 
                 if badgeCount > 0 {
                     Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
                         .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(isSelected ? DesignTokens.primary : Color.white)
+                        .foregroundStyle(Color.white)
                         .padding(.horizontal, 6.5)
                         .padding(.vertical, 2)
-                        .background(
-                            isSelected ? Color.white : DesignTokens.danger,
-                            in: Capsule()
-                        )
+                        .background(DesignTokens.danger, in: Capsule())
                 } else if tab.isPlanned && !isSelected {
                     Text("规划中")
                         .font(.system(size: 9.5, weight: .medium))
@@ -87,11 +130,7 @@ private struct SidebarNavRow: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .background {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: DesignTokens.buttonRadius, style: .continuous)
-                        .fill(DesignTokens.primary)
-                        .shadow(color: DesignTokens.primary.opacity(0.24), radius: 6, x: 0, y: 2)
-                } else if isHovering {
+                if !isSelected && isHovering {
                     RoundedRectangle(cornerRadius: DesignTokens.buttonRadius, style: .continuous)
                         .fill(Color.primary.opacity(0.05))
                 }

@@ -87,7 +87,8 @@ object TransportRouter {
         context: Context,
         reqId: String,
         json: String,
-        timeoutMs: Int = 2_500
+        timeoutMs: Int = 2_500,
+        overrideWifiIp: String? = null
     ): Pair<ActiveTransport, String>? = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
         val store = ConnectionStore(appCtx)
@@ -102,13 +103,15 @@ object TransportRouter {
             return@withContext null
         }
 
-        val target = store.lastConnected()
-        if (target == null || target.ipAddress.isBlank() || !DeviceStatusCollector.isLanReachableNetwork(appCtx)) {
+        val targetIp = overrideWifiIp?.takeIf { it.isNotBlank() }
+            ?: store.lastConnected()?.ipAddress?.takeIf { it.isNotBlank() }
+            ?: return@withContext null
+        if (!DeviceStatusCollector.isLanReachableNetwork(appCtx)) {
             return@withContext null
         }
         val tcpReply = runCatching {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress(target.ipAddress, Protocol.MESSAGE_PORT), timeoutMs)
+                socket.connect(InetSocketAddress(targetIp, Protocol.MESSAGE_PORT), timeoutMs)
                 socket.soTimeout = timeoutMs
                 val out = socket.getOutputStream()
                 out.write((json + "\n").toByteArray(Charsets.UTF_8))

@@ -128,7 +128,7 @@ struct DeviceStatusCard: View {
     @ObservedObject var state: AppState
 
     private var batteryProgress: Double {
-        guard let level = state.batteryLevel else { return 0 }
+        guard state.isDeviceConnected, let level = state.batteryLevel else { return 0 }
         return min(1.0, max(0.0, Double(level) / 100.0))
     }
 
@@ -152,8 +152,32 @@ struct DeviceStatusCard: View {
     }
 
     private var bluetoothText: String {
-        guard let enabled = state.bluetoothEnabled else { return "待接入" }
-        return enabled ? "已开启" : "未开启"
+        switch state.connectionStatus {
+        case .connected:
+            guard let enabled = state.bluetoothEnabled else { return "--" }
+            return enabled ? "已开启" : "未开启"
+        case .offline:
+            return "--"
+        case .unpaired:
+            return "待连接"
+        }
+    }
+
+    private var bluetoothDotColor: Color? {
+        guard state.isDeviceConnected, state.bluetoothEnabled == true else { return nil }
+        return DesignTokens.success
+    }
+
+    private var batterySubtitle: String {
+        switch state.connectionStatus {
+        case .connected:
+            if state.batteryLevel == nil { return "获取中" }
+            return state.isCharging == true ? "充电中" : "电量正常"
+        case .offline:
+            return "已离线"
+        case .unpaired:
+            return "待连接"
+        }
     }
 
     var body: some View {
@@ -176,7 +200,7 @@ struct DeviceStatusCard: View {
                             .stroke(DesignTokens.textSecondary.opacity(0.16), lineWidth: 8)
                             .frame(width: 96, height: 96)
 
-                        if state.batteryLevel != nil {
+                        if state.isDeviceConnected, state.batteryLevel != nil {
                             Circle()
                                 .trim(from: 0, to: batteryProgress)
                                 .stroke(
@@ -191,10 +215,10 @@ struct DeviceStatusCard: View {
                             Image(systemName: "iphone")
                                 .font(.system(size: 18, weight: .medium))
                                 .foregroundStyle(state.isDeviceConnected ? DesignTokens.primary : DesignTokens.textSecondary)
-                            Text(state.batteryLevel.map { "\($0)%" } ?? "--")
+                            Text(state.isDeviceConnected ? (state.batteryLevel.map { "\($0)%" } ?? "--") : "--")
                                 .font(.system(size: 16, weight: .bold))
                                 .foregroundStyle(DesignTokens.textPrimary)
-                            Text(state.batteryLevel == nil ? "电量待接入" : (state.isCharging == true ? "充电中" : "电量正常"))
+                            Text(batterySubtitle)
                                 .font(.system(size: 10))
                                 .foregroundStyle(DesignTokens.textSecondary)
                         }
@@ -212,7 +236,7 @@ struct DeviceStatusCard: View {
                             icon: "dot.radiowaves.left.and.right",
                             label: "蓝牙状态",
                             value: bluetoothText,
-                            dotColor: state.bluetoothEnabled == true ? DesignTokens.success : nil
+                            dotColor: bluetoothDotColor
                         )
                         StatusMetricRow(
                             icon: "clock",
@@ -239,10 +263,11 @@ struct DeviceStatusCard: View {
                         Image(systemName: "info.circle.fill")
                             .foregroundStyle(DesignTokens.primary)
                             .font(.system(size: 13))
+                        let isBt = (state.preferredTransportMode == .bluetoothOnly)
                         Text(state.connectionStatus == .connected
-                             ? "局域网通道运行正常，点击查看端口与连接诊断"
+                             ? (isBt ? "蓝牙 RFCOMM 通道运行正常，点击查看连接诊断" : "局域网通道运行正常，点击查看端口与连接诊断")
                              : (state.connectionStatus == .offline
-                                ? "设备当前已离线，手机回到同 Wi-Fi 后将自动重连"
+                                ? (isBt ? "蓝牙连接已断开，手机靠近后将自动重连或重新直连" : "设备当前已离线，手机回到同 Wi-Fi 后将自动重连")
                                 : "本地服务已就绪，点击查看高级诊断与运行日志"))
                             .font(.system(size: 12))
                             .foregroundStyle(DesignTokens.textPrimary)

@@ -89,7 +89,14 @@ struct DiagnosticsPane: View {
                         )
                         DiagnosticMetricBox(
                             label: "网络延迟",
-                            value: state.rttMs.map { "\($0) ms" } ?? "待接入"
+                            value: {
+                                switch state.connectionStatus {
+                                case .connected:
+                                    return state.rttMs.map { "\($0) ms" } ?? "获取中"
+                                case .offline, .unpaired:
+                                    return "--"
+                                }
+                            }()
                         )
                         DiagnosticMetricBox(
                             label: "最近心跳 / 活跃",
@@ -104,7 +111,14 @@ struct DiagnosticsPane: View {
                         )
                         DiagnosticMetricBox(
                             label: "丢包率",
-                            value: state.packetLossRate.map { String(format: "%.1f%%", $0 * 100) } ?? "待接入"
+                            value: {
+                                switch state.connectionStatus {
+                                case .connected:
+                                    return state.packetLossRate.map { String(format: "%.1f%%", $0 * 100) } ?? "获取中"
+                                case .offline, .unpaired:
+                                    return "--"
+                                }
+                            }()
                         )
                         DiagnosticMetricBox(
                             label: "最近一次连接错误",
@@ -112,7 +126,14 @@ struct DiagnosticsPane: View {
                         )
                         DiagnosticMetricBox(
                             label: "手机通知监听",
-                            value: state.phoneNotificationListenerBound.map { $0 ? "已绑定" : "未绑定（需重绑）" } ?? "待上报"
+                            value: {
+                                switch state.connectionStatus {
+                                case .connected:
+                                    return state.phoneNotificationListenerBound.map { $0 ? "已绑定" : "未绑定（需重绑）" } ?? "获取中"
+                                case .offline, .unpaired:
+                                    return "--"
+                                }
+                            }()
                         )
                     }
                 }
