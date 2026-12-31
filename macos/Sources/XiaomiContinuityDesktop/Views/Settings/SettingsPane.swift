@@ -19,13 +19,12 @@ struct SettingsPane: View {
 
                 Spacer()
 
-                Picker("", selection: $state.settingsSubTab) {
-                    ForEach(SettingsSubTab.allCases) { subTab in
-                        Text(subTab.rawValue).tag(subTab)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 220)
+                FluidSegmentedControl(
+                    items: SettingsSubTab.allCases,
+                    selection: $state.settingsSubTab,
+                    title: { $0.rawValue }
+                )
+                .frame(width: 224)
             }
 
             if state.settingsSubTab == .general {
@@ -85,13 +84,13 @@ struct SettingsPane: View {
                                     .foregroundStyle(DesignTokens.textSecondary)
                             }
                             Spacer()
-                            Picker("", selection: $state.preferredTransportMode) {
-                                ForEach(TransportPreferenceMode.allCases) { mode in
-                                    Text(mode.displayName).tag(mode)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(width: 260)
+                            FluidSegmentedControl(
+                                items: TransportPreferenceMode.allCases,
+                                selection: $state.preferredTransportMode,
+                                title: { $0.displayName },
+                                trackBackground: DesignTokens.pageBackground
+                            )
+                            .frame(width: 264)
                         }
 
                         HStack(spacing: 8) {

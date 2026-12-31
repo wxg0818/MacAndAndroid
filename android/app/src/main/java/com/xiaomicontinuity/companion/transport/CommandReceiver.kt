@@ -23,7 +23,7 @@ import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Android 端反向指令接收服务（TCP 38902）：
@@ -32,7 +32,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 object CommandReceiver {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val started = AtomicBoolean(false)
+    private val lifecycleLock = Any()
+    private val generation = AtomicLong(0L)
     @Volatile
     private var acceptJob: Job? = null
     @Volatile
@@ -44,47 +45,59 @@ object CommandReceiver {
             stop()
             return
         }
-        if (!started.compareAndSet(false, true)) return
-
-        acceptJob = scope.launch {
-            var retryDelayMs = 2_000L
-            while (isActive && started.get()) {
-                if (ConnectionStore(appCtx).transportMode() != TransportMode.WIFI_ONLY) {
-                    break
-                }
-                try {
-                    ServerSocket().use { server ->
-                        activeServer = server
-                        server.reuseAddress = true
-                        server.bind(InetSocketAddress(Protocol.COMMAND_PORT))
-                        retryDelayMs = 2_000L
-                        AppLogger.log(appCtx, "CmdRecv", "反向指令服务已在 TCP ${Protocol.COMMAND_PORT} 监听")
-                        while (isActive && started.get()) {
-                            val client = server.accept()
-                            scope.launch {
-                                handleClient(appCtx, client)
+        synchronized(lifecycleLock) {
+            if (acceptJob?.isActive == true) return
+            val myGen = generation.incrementAndGet()
+            val prevJob = acceptJob
+            acceptJob = scope.launch {
+                // 等待旧监听协程彻底释放 TCP 端口后再 bind，避免切模式瞬间触发 EADDRINUSE
+                runCatching { prevJob?.join() }
+                var retryDelayMs = 2_000L
+                while (isActive && generation.get() == myGen) {
+                    if (ConnectionStore(appCtx).transportMode() != TransportMode.WIFI_ONLY) {
+                        break
+                    }
+                    try {
+                        ServerSocket().use { server ->
+                            synchronized(lifecycleLock) {
+                                if (generation.get() != myGen) return@use
+                                activeServer = server
+                            }
+                            server.reuseAddress = true
+                            server.bind(InetSocketAddress(Protocol.COMMAND_PORT))
+                            retryDelayMs = 2_000L
+                            AppLogger.log(appCtx, "CmdRecv", "反向指令服务已在 TCP ${Protocol.COMMAND_PORT} 监听")
+                            while (isActive && generation.get() == myGen) {
+                                val client = server.accept()
+                                scope.launch {
+                                    handleClient(appCtx, client)
+                                }
+                            }
+                        }
+                    } catch (err: Exception) {
+                        if (generation.get() != myGen || !isActive) break
+                        AppLogger.log(appCtx, "CmdRecv", "反向指令服务异常，将在 ${retryDelayMs / 1000}s 后自动重试", err)
+                        delay(retryDelayMs)
+                        retryDelayMs = (retryDelayMs * 2).coerceAtMost(10_000L)
+                    } finally {
+                        synchronized(lifecycleLock) {
+                            if (generation.get() == myGen) {
+                                activeServer = null
                             }
                         }
                     }
-                } catch (err: Exception) {
-                    if (!started.get() || !isActive) break
-                    AppLogger.log(appCtx, "CmdRecv", "反向指令服务异常，将在 ${retryDelayMs / 1000}s 后自动重试", err)
-                    delay(retryDelayMs)
-                    retryDelayMs = (retryDelayMs * 2).coerceAtMost(10_000L)
-                } finally {
-                    activeServer = null
                 }
             }
-            started.set(false)
         }
     }
 
     fun stop() {
-        started.set(false)
-        runCatching { activeServer?.close() }
-        activeServer = null
-        acceptJob?.cancel()
-        acceptJob = null
+        synchronized(lifecycleLock) {
+            generation.incrementAndGet()
+            runCatching { activeServer?.close() }
+            activeServer = null
+            acceptJob?.cancel()
+        }
     }
 
     private fun handleClient(context: Context, socket: Socket) {

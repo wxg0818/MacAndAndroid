@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import com.xiaomicontinuity.companion.discovery.UdpDiscovery
 import com.xiaomicontinuity.companion.notifications.NotificationForwardService
 import com.xiaomicontinuity.companion.protocol.Protocol
 import com.xiaomicontinuity.companion.util.AppLogger
@@ -13,6 +14,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedReader
@@ -34,11 +38,15 @@ object HeartbeatManager {
     private const val CONNECT_TIMEOUT_MS = 2_500
     private const val READ_TIMEOUT_MS = 2_500
     private const val WINDOW_SIZE = 20
+    private const val REDISCOVERY_WINDOW_MS = 1_500
+    private const val REDISCOVERY_COOLDOWN_MS = 30_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val started = AtomicBoolean(false)
     private val seqCounter = AtomicInteger(0)
     private val wakeChannel = Channel<Unit>(Channel.CONFLATED)
+    private val pendingRediscovery = AtomicBoolean(false)
+    private val skipCachedIpOnce = AtomicBoolean(false)
 
     @Volatile
     private var lastRttMs: Int? = null
@@ -48,6 +56,17 @@ object HeartbeatManager {
     private var wasOnline: Boolean = false
     @Volatile
     private var lastActiveTransport: ActiveTransport? = null
+    @Volatile
+    private var lastRediscoveryAtMillis: Long = 0L
+
+    private val _isWifiOnline = MutableStateFlow(false)
+    val isWifiOnline: StateFlow<Boolean> = _isWifiOnline.asStateFlow()
+
+    private val _activeWifiIp = MutableStateFlow<String?>(null)
+    val activeWifiIp: StateFlow<String?> = _activeWifiIp.asStateFlow()
+
+    private val _lastRttMsFlow = MutableStateFlow<Int?>(null)
+    val lastRttMsFlow: StateFlow<Int?> = _lastRttMsFlow.asStateFlow()
 
     private val windowLock = Any()
     private val recentResults = ArrayDeque<Boolean>(WINDOW_SIZE)
@@ -71,9 +90,10 @@ object HeartbeatManager {
                     TransportMode.BLUETOOTH_ONLY -> BluetoothRfcommClient.isConnected.value
                 }
                 val delayMs = if (!canRun) {
+                    markWifiOffline(appCtx, reason = "网络不可用或已切换传输模式")
                     60_000L
                 } else {
-                    val outcome = sendHeartbeatOnce(appCtx)
+                    val outcome = runHeartbeatCycle(appCtx, mode)
                     nextDelayMillis(outcome)
                 }
 
@@ -88,6 +108,127 @@ object HeartbeatManager {
     fun triggerNow() {
         consecutiveFailures = 0
         wakeChannel.trySend(Unit)
+    }
+
+    /** 手动握手成功后立即同步唯一真相来源，避免首包心跳到达前 UI 闪烁。 */
+    fun markWifiConnected(ipAddress: String) {
+        if (ipAddress.isBlank()) return
+        consecutiveFailures = 0
+        wasOnline = true
+        _activeWifiIp.value = ipAddress
+        _isWifiOnline.value = true
+        wakeChannel.trySend(Unit)
+    }
+
+    /**
+     * 业务层（如测试消息）主动发送超时/失败时上报：
+     * 1) 若失败目标正是当前活跃 IP，先立刻置离线；
+     * 2) 排队一次跳过旧 IP 的 UDP 重发现，避免拿刚超时的旧 IP 再白等一轮心跳超时。
+     */
+    fun reportWifiSendFailure(context: Context, failedIp: String?) {
+        val appCtx = context.applicationContext
+        if (ConnectionStore(appCtx).transportMode() != TransportMode.WIFI_ONLY) return
+        val currentActive = _activeWifiIp.value
+        if (failedIp.isNullOrBlank() || currentActive == null || currentActive == failedIp) {
+            markWifiOffline(appCtx, reason = "向 ${failedIp ?: "Mac"} 发送失败")
+        }
+        skipCachedIpOnce.set(true)
+        pendingRediscovery.set(true)
+        wakeChannel.trySend(Unit)
+    }
+
+    private fun markWifiOffline(context: Context, reason: String) {
+        val wasWifiOnline = _isWifiOnline.value || wasOnline
+        _isWifiOnline.value = false
+        _activeWifiIp.value = null
+        wasOnline = false
+        consecutiveFailures = 0
+        if (wasWifiOnline) {
+            AppLogger.log(context, "Heartbeat", "局域网已离线（$reason）")
+        }
+    }
+
+    /**
+     * 单协程串行执行一轮心跳周期（离线判定与 UDP 重发现严格有序，不并发竞速）：
+     * - 信号 A（切网 onAvailable / 业务发送失败）：跨网段或显式跳过旧 IP 时直接 UDP 重发现，否则先探一次旧 IP 再重发现；
+     * - 信号 B（网络未断但 Mac 换 IP）：连续失败 2 次先完成离线判定，随后按 30s 冷却执行一次 UDP 重发现。
+     */
+    private suspend fun runHeartbeatCycle(context: Context, mode: TransportMode): Outcome {
+        if (mode != TransportMode.WIFI_ONLY) {
+            return sendHeartbeatOnce(context)
+        }
+
+        val shouldRediscoverNow = pendingRediscovery.getAndSet(false)
+        val forceSkipCachedIp = skipCachedIpOnce.getAndSet(false)
+        if (shouldRediscoverNow) {
+            val savedIp = ConnectionStore(context).lastConnected()?.ipAddress
+            val crossSubnet = isLikelyCrossSubnet(FileTransferManager.getLocalIpv4Address(), savedIp)
+            if (forceSkipCachedIp || crossSubnet) {
+                val rediscovered = tryRediscoverSameMac(context, ignoreCooldown = true)
+                if (rediscovered) return Outcome.OK
+                markWifiOffline(context, reason = "切换局域网后未发现已配对 Mac")
+                return Outcome.FAILED
+            }
+            val firstTry = sendHeartbeatOnce(context)
+            if (firstTry == Outcome.OK || firstTry == Outcome.UNAUTHORIZED || firstTry == Outcome.SKIPPED) {
+                return firstTry
+            }
+            val rediscovered = tryRediscoverSameMac(context, ignoreCooldown = true)
+            if (rediscovered) return Outcome.OK
+            return firstTry
+        }
+
+        val outcome = sendHeartbeatOnce(context)
+        if (outcome == Outcome.FAILED && consecutiveFailures >= 2) {
+            // 信号 B：先完成离线判定，再顺序尝试重发现（30s 冷却）
+            if (tryRediscoverSameMac(context, ignoreCooldown = false)) {
+                return Outcome.OK
+            }
+        }
+        return outcome
+    }
+
+    private suspend fun tryRediscoverSameMac(context: Context, ignoreCooldown: Boolean): Boolean {
+        val store = ConnectionStore(context)
+        if (store.transportMode() != TransportMode.WIFI_ONLY) return false
+        val saved = store.lastConnected() ?: return false
+        val token = store.activeAuthToken() ?: return false
+        if (!DeviceStatusCollector.isLanReachableNetwork(context)) return false
+
+        val now = System.currentTimeMillis()
+        if (!ignoreCooldown && now - lastRediscoveryAtMillis < REDISCOVERY_COOLDOWN_MS) {
+            return false
+        }
+        lastRediscoveryAtMillis = now
+
+        val discovered = UdpDiscovery().discoverAll(windowMillis = REDISCOVERY_WINDOW_MS)
+        val matched = discovered.firstOrNull { mac ->
+            mac.label.equals(saved.label, ignoreCase = true)
+        } ?: return false
+
+        val newIp = matched.address.hostAddress?.takeIf { it.isNotBlank() } ?: return false
+        val verifyOutcome = sendHeartbeatOnce(context, overrideWifiIp = newIp)
+        if (verifyOutcome == Outcome.OK) {
+            if (newIp != saved.ipAddress) {
+                store.remember(ipAddress = newIp, label = matched.label, authToken = token)
+                AppLogger.log(context, "Heartbeat", "局域网自动重发现成功：${matched.label} IP 已更新 ${saved.ipAddress} -> $newIp")
+            }
+            _activeWifiIp.value = newIp
+            return true
+        }
+        return false
+    }
+
+    private fun isLikelyCrossSubnet(localIp: String?, targetIp: String?): Boolean {
+        if (localIp.isNullOrBlank() || targetIp.isNullOrBlank()) return false
+        // Tailscale 100.64.0.0/10 允许跨局域网直连，不视为跨网段失效
+        if (targetIp.startsWith("100.") || localIp.startsWith("100.")) return false
+        val localParts = localIp.split(".")
+        val targetParts = targetIp.split(".")
+        if (localParts.size != 4 || targetParts.size != 4) return false
+        return localParts[0] != targetParts[0] ||
+            localParts[1] != targetParts[1] ||
+            localParts[2] != targetParts[2]
     }
 
     private enum class Outcome {
@@ -111,7 +252,10 @@ object HeartbeatManager {
         }
     }
 
-    private suspend fun sendHeartbeatOnce(context: Context): Outcome {
+    private suspend fun sendHeartbeatOnce(
+        context: Context,
+        overrideWifiIp: String? = null
+    ): Outcome {
         val store = ConnectionStore(context)
         val token = store.activeAuthToken() ?: return Outcome.SKIPPED
         val targetLabel = store.lastConnected()?.label
@@ -148,7 +292,8 @@ object HeartbeatManager {
                 context = context,
                 reqId = reqId,
                 json = request.toJson(),
-                timeoutMs = CONNECT_TIMEOUT_MS
+                timeoutMs = CONNECT_TIMEOUT_MS,
+                overrideWifiIp = overrideWifiIp
             )
             if (pair == null) {
                 recordSample(success = false)
@@ -162,6 +307,14 @@ object HeartbeatManager {
                 "ok" -> {
                     val rtt = (System.currentTimeMillis() - resp.echoSentAtMillis).coerceIn(0L, 9999L).toInt()
                     lastRttMs = rtt
+                    _lastRttMsFlow.value = rtt
+                    val isLanOk = (activeTransport == ActiveTransport.WIFI || activeTransport == ActiveTransport.TAILSCALE)
+                    _isWifiOnline.value = isLanOk
+                    _activeWifiIp.value = if (isLanOk) {
+                        overrideWifiIp ?: store.lastConnected()?.ipAddress
+                    } else {
+                        null
+                    }
                     recordSample(success = true)
                     consecutiveFailures = 0
                     if (!wasOnline) {
@@ -181,6 +334,8 @@ object HeartbeatManager {
                     Outcome.OK
                 }
                 "unauthorized" -> {
+                    _isWifiOnline.value = false
+                    _activeWifiIp.value = null
                     if (wasOnline) {
                         wasOnline = false
                         AppLogger.log(context, "Heartbeat", "心跳鉴权被拒绝，需重新配对")
@@ -206,6 +361,10 @@ object HeartbeatManager {
 
     private fun handleFailure(context: Context, reason: String) {
         consecutiveFailures++
+        if (consecutiveFailures >= 2) {
+            _isWifiOnline.value = false
+            _activeWifiIp.value = null
+        }
         if (wasOnline && consecutiveFailures == 2) {
             wasOnline = false
             AppLogger.log(context, "Heartbeat", "心跳连续失败，进入离线退避模式（$reason）")
@@ -237,10 +396,17 @@ object HeartbeatManager {
                 .build()
             cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    // 仅在局域网模式下确保反向指令服务存活并探测重连
+                    // 仅在局域网模式下确保反向指令服务存活并排队重发现/探测重连
                     if (ConnectionStore(context).transportMode() == TransportMode.WIFI_ONLY) {
                         CommandReceiver.start(context)
+                        pendingRediscovery.set(true)
                         triggerNow()
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (ConnectionStore(context).transportMode() == TransportMode.WIFI_ONLY) {
+                        markWifiOffline(context, reason = "Wi-Fi 已断开或正在切换")
                     }
                 }
             })

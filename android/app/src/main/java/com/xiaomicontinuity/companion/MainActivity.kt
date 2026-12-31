@@ -356,7 +356,7 @@ fun CompanionApp() {
             delay(220)
             connectStep = ConnectStep.Handshaking
             val deviceName = DeviceStatusCollector.friendlyDeviceName(context)
-            val phoneIp = localIp ?: "unknown"
+            val phoneIp = FileTransferManager.getLocalIpv4Address() ?: "unknown"
             val result = handshakeClient.handshake(
                 targetAddress = target.address,
                 deviceId = connectionStore.deviceId(),
@@ -381,7 +381,7 @@ fun CompanionApp() {
                         authToken = finalToken
                     )
                     HeartbeatManager.start(context)
-                    HeartbeatManager.triggerNow()
+                    HeartbeatManager.markWifiConnected(targetIp)
                     statusText = "已连接：${result.response.macName} ($targetIp)"
                 }
                 is HandshakeClient.HandshakeResult.Failure -> {
@@ -389,6 +389,7 @@ fun CompanionApp() {
                     if (result.rejected) {
                         connectionStore.clearTokenForIp(targetIp)
                     }
+                    AppLogger.log(context, "Handshake", "Wi-Fi 握手失败 ($targetIp)：${result.reason}")
                     connectStep = ConnectStep.Failed
                     connectError = result.reason
                     statusText = "连接失败：${result.reason}"
@@ -414,6 +415,41 @@ fun CompanionApp() {
     }
 
     var transportMode by remember { mutableStateOf(connectionStore.transportMode()) }
+
+    // 订阅后台 Wi-Fi 心跳唯一真相来源（双向同步：在线同步最新 IP，离线立刻清空 connectedAddress 避免假在线）
+    val wifiHeartbeatOnline by HeartbeatManager.isWifiOnline.collectAsState()
+    val activeWifiIp by HeartbeatManager.activeWifiIp.collectAsState()
+    LaunchedEffect(wifiHeartbeatOnline, activeWifiIp, transportMode) {
+        if (transportMode == com.xiaomicontinuity.companion.transport.TransportMode.WIFI_ONLY && wifiHeartbeatOnline) {
+            val saved = connectionStore.lastConnected()
+            val targetIp = activeWifiIp?.takeIf { it.isNotBlank() } ?: saved?.ipAddress.orEmpty()
+            if (targetIp.isNotBlank()) {
+                val resolvedAddr = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching { InetAddress.getByName(targetIp) }.getOrNull()
+                }
+                if (resolvedAddr != null) {
+                    val ipChanged = connectedAddress?.hostAddress != resolvedAddr.hostAddress
+                    if (ipChanged || connectedAddress == null || connectStep == ConnectStep.Failed || connectStep == ConnectStep.Idle) {
+                        val label = saved?.label ?: targetIp
+                        connectedAddress = resolvedAddr
+                        connectedLabel = label
+                        connectedToken = saved?.authToken ?: connectionStore.tokenForIp(targetIp)
+                        connectError = null
+                        activePairingCode = null
+                        connectStep = ConnectStep.Done
+                        statusText = "已连接：$label ($targetIp)"
+                    }
+                }
+            }
+        } else if (transportMode == com.xiaomicontinuity.companion.transport.TransportMode.WIFI_ONLY && !wifiHeartbeatOnline) {
+            if (connectedAddress != null) {
+                connectedAddress = null
+                if (connectStep == ConnectStep.Done) {
+                    connectStep = ConnectStep.Idle
+                }
+            }
+        }
+    }
     val btConnected by com.xiaomicontinuity.companion.transport.BluetoothRfcommClient.isConnected.collectAsState()
     val btMacName by com.xiaomicontinuity.companion.transport.BluetoothRfcommClient.connectedMacName.collectAsState()
     val btMacAddress by com.xiaomicontinuity.companion.transport.BluetoothRfcommClient.connectedMacAddress.collectAsState()
@@ -729,6 +765,7 @@ fun CompanionApp() {
                             statusText = if (result.isSuccess) {
                                 "测试消息已成功发送到 $connectedLabel"
                             } else {
+                                HeartbeatManager.reportWifiSendFailure(context, address.hostAddress)
                                 "发送失败：${result.exceptionOrNull()?.message}"
                             }
                         }
@@ -1586,9 +1623,7 @@ private fun NotificationsTabContent(
 
             OutlinedButton(
                 onClick = {
-                    runCatching {
-                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                    }
+                    openNotificationListenerSettings(context)
                 },
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -2252,5 +2287,30 @@ private fun FilesTabContent(
                 }
             }
         }
+    }
+}
+
+/**
+ * 优先使用 Android 11+ (API 30+) 的单应用通知使用权详情页直达 Intent，
+ * 省去用户在「读取、回复和控制通知」总列表里手动翻找 AndroidToMac；
+ * 若个别 ROM 裁剪了该页面，则自动优雅回退到系统总列表页。
+ */
+private fun openNotificationListenerSettings(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val component = android.content.ComponentName(
+            context,
+            NotificationForwardService::class.java
+        ).flattenToString()
+        val detailIntent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).apply {
+            putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, component)
+        }
+        val jumped = runCatching {
+            context.startActivity(detailIntent)
+            true
+        }.getOrDefault(false)
+        if (jumped) return
+    }
+    runCatching {
+        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
     }
 }

@@ -34,8 +34,11 @@ struct MainWindowView: View {
                         SettingsPane(state: state, log: log)
                     }
                 }
+                .id(state.selectedTab)
+                .transition(.opacity.combined(with: .offset(y: 4)))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
+            .animation(.easeOut(duration: 0.18), value: state.selectedTab)
         }
         .frame(minWidth: 860, minHeight: 560)
         .overlay(alignment: .topTrailing) {

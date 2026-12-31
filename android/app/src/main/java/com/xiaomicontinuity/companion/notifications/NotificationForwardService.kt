@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
 import com.xiaomicontinuity.companion.protocol.Protocol
 import com.xiaomicontinuity.companion.transport.CommandReceiver
 import com.xiaomicontinuity.companion.transport.ConnectionStore
@@ -76,7 +77,7 @@ class NotificationForwardService : NotificationListenerService() {
 
         if (sbn.isOngoing) return
         if (isSystemNoiseNotification(notification)) {
-            AppLogger.log(applicationContext, "NotifySvc", "忽略系统噪声通知 pkg=$pkg flags=${notification.flags} cat=${notification.category}")
+            Log.d("NotifySvc", "忽略系统噪声通知 pkg=$pkg flags=${notification.flags} cat=${notification.category}")
             return
         }
 
@@ -102,7 +103,7 @@ class NotificationForwardService : NotificationListenerService() {
             return
         }
         if (isNoiseText(title, body)) {
-            AppLogger.log(applicationContext, "NotifySvc", "忽略保活文案通知 pkg=$pkg title=$title")
+            Log.d("NotifySvc", "忽略保活文案通知 pkg=$pkg title=$title")
             return
         }
 
